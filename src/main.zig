@@ -19,6 +19,18 @@ const usage_text =
     \\  --dim <0|1|2>           Only report this homology dimension
     \\  --voids                 Report enclosed cavities at --level instead of pairs
     \\  --level <A2>            Alpha level for --voids and the summary [0]
+    \\  --betti-curve <LO:HI:N> Report Betti numbers at N levels from LO to HI
+    \\                          instead of pairs
+    \\  --stats                 Report per-dimension summary statistics of the
+    \\                          pairs (count, total, max and mean persistence,
+    \\                          mean birth and death, entropy) instead of pairs
+    \\  --grid-scale <alpha|radius>  Unit of LO and HI: alpha (A^2) or the signed
+    \\                          radius sqrt(|alpha|) in A [alpha]
+    \\  --atoms <NAMES>         Keep only atoms with these names, e.g. CA or N,CA,C
+    \\  --elements <SYMBOLS>    Keep only these elements, e.g. C,N
+    \\  --chains <IDS>          Keep only these chains
+    \\  --radius <A>            Use this radius for every atom (0 gives the
+    \\                          unweighted alpha complex)
     \\  --model <N>             Model number to read [1]
     \\  --hydrogens             Keep hydrogen atoms
     \\  --no-hetatm             Drop HETATM records
@@ -42,8 +54,53 @@ const Config = struct {
     measure: bool = false,
     level: f64 = 0.0,
     precision: u8 = 4,
+    betti_curve: ?ztopo.vectorize.Grid = null,
+    stats: bool = false,
+    grid_scale: GridScale = .alpha,
+    select: Selection = .{},
+    radius: ?f64 = null,
     input: ztopo.input.Options = .{},
 };
+
+const GridScale = enum { alpha, radius };
+
+/// Comma-separated allow-lists; `null` keeps everything.
+const Selection = struct {
+    atoms: ?[]const u8 = null,
+    elements: ?[]const u8 = null,
+    chains: ?[]const u8 = null,
+
+    fn listed(list: ?[]const u8, field: []const u8, ignore_case: bool) bool {
+        const l = list orelse return true;
+        const value = std.mem.trimEnd(u8, field, " ");
+        var it = std.mem.tokenizeScalar(u8, l, ',');
+        while (it.next()) |item| {
+            if (if (ignore_case) std.ascii.eqlIgnoreCase(item, value) else std.mem.eql(u8, item, value)) return true;
+        }
+        return false;
+    }
+
+    fn matches(self: Selection, a: ztopo.input.Atom) bool {
+        return listed(self.atoms, &a.name, false) and
+            listed(self.elements, &a.element, true) and
+            listed(self.chains, &a.chain, false);
+    }
+
+    fn active(self: Selection) bool {
+        return self.atoms != null or self.elements != null or self.chains != null;
+    }
+};
+
+/// `LO:HI:N` with HI >= LO and N >= 1.
+fn parseGrid(text: []const u8) ?ztopo.vectorize.Grid {
+    var it = std.mem.splitScalar(u8, text, ':');
+    const lo = std.fmt.parseFloat(f64, it.next() orelse return null) catch return null;
+    const hi = std.fmt.parseFloat(f64, it.next() orelse return null) catch return null;
+    const n = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    if (it.next() != null) return null;
+    if (!std.math.isFinite(lo) or !std.math.isFinite(hi) or hi < lo or n == 0) return null;
+    return .{ .lo = lo, .hi = hi, .n = n };
+}
 
 fn fail(comptime format: []const u8, args: anytype) noreturn {
     std.debug.print("Error: " ++ format ++ "\n", args);
@@ -107,6 +164,24 @@ fn parseArgs(args: []const []const u8, config: *Config) Action {
             config.voids = true;
         } else if (eql(u8, a, "--level")) {
             config.level = parseFloat(a, nextValue(args, &i));
+        } else if (eql(u8, a, "--betti-curve")) {
+            const v = nextValue(args, &i);
+            config.betti_curve = parseGrid(v) orelse fail("invalid --betti-curve, expected LO:HI:N: {s}", .{v});
+        } else if (eql(u8, a, "--stats")) {
+            config.stats = true;
+        } else if (eql(u8, a, "--grid-scale")) {
+            const v = nextValue(args, &i);
+            config.grid_scale = std.meta.stringToEnum(GridScale, v) orelse fail("invalid --grid-scale: {s}", .{v});
+        } else if (eql(u8, a, "--atoms")) {
+            config.select.atoms = nextValue(args, &i);
+        } else if (eql(u8, a, "--elements")) {
+            config.select.elements = nextValue(args, &i);
+        } else if (eql(u8, a, "--chains")) {
+            config.select.chains = nextValue(args, &i);
+        } else if (eql(u8, a, "--radius")) {
+            const r = parseFloat(a, nextValue(args, &i));
+            if (r < 0.0) fail("--radius must not be negative", .{});
+            config.radius = r;
         } else if (eql(u8, a, "--precision")) {
             const v = nextValue(args, &i);
             config.precision = std.fmt.parseInt(u8, v, 10) catch fail("invalid --precision: {s}", .{v});
@@ -121,6 +196,8 @@ fn parseArgs(args: []const []const u8, config: *Config) Action {
             config.path = a;
         }
     }
+    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats);
+    if (modes > 1) fail("--voids, --betti-curve and --stats are exclusive", .{});
     return .run;
 }
 
@@ -150,6 +227,30 @@ const Loaded = struct {
     fn deinit(self: *Loaded, allocator: std.mem.Allocator) void {
         allocator.free(self.atoms);
         allocator.free(self.radii);
+    }
+
+    /// Drop the atoms that `selection` rejects and apply the radius
+    /// override. Keeps the order; the slices shrink in place.
+    fn restrict(self: *Loaded, allocator: std.mem.Allocator, selection: Selection, radius: ?f64) !void {
+        if (selection.active()) {
+            var n: usize = 0;
+            var unknown: usize = 0;
+            for (self.atoms, self.radii) |a, r| {
+                if (!selection.matches(a)) continue;
+                // Only structure files count unknown elements.
+                if (self.unknown > 0 and !ztopo.radii.vdwRadius(a.element).known) unknown += 1;
+                self.atoms[n] = a;
+                self.radii[n] = r;
+                n += 1;
+            }
+            self.atoms = try allocator.realloc(self.atoms, n);
+            self.radii = try allocator.realloc(self.radii, n);
+            self.unknown = unknown;
+        }
+        if (radius) |r| {
+            @memset(self.radii, r);
+            self.unknown = 0;
+        }
     }
 };
 
@@ -250,6 +351,59 @@ fn writeVoids(w: *std.Io.Writer, atoms: []const ztopo.input.Atom, voids: []const
     return written;
 }
 
+/// One row per grid level: the level in both units, then b0, b1, b2.
+fn writeBettiCurve(
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    pairs: []const ztopo.persistence.Pair,
+    grid: ztopo.vectorize.Grid,
+    config: Config,
+) !void {
+    // On the radius scale the pairs are mapped instead of the grid: the
+    // signed square root is monotone, so the counts are the same.
+    var mapped: ?[]ztopo.persistence.Pair = null;
+    defer if (mapped) |m| allocator.free(m);
+    if (config.grid_scale == .radius) {
+        const m = try allocator.dupe(ztopo.persistence.Pair, pairs);
+        for (m) |*p| {
+            p.birth = radiusScale(p.birth);
+            if (!p.isEssential()) p.death = radiusScale(p.death);
+        }
+        mapped = m;
+    }
+    const curve = try ztopo.vectorize.bettiCurve(allocator, mapped orelse pairs, grid);
+    defer allocator.free(curve);
+
+    const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+    try w.writeAll("alpha\tradius\tb0\tb1\tb2\n");
+    for (curve, 0..) |b, i| {
+        const x = grid.at(i);
+        const alpha_value = if (config.grid_scale == .radius) x * @abs(x) else x;
+        const radius = if (config.grid_scale == .radius) x else radiusScale(x);
+        try w.printFloat(alpha_value, prec);
+        try w.writeByte('\t');
+        try w.printFloat(radius, prec);
+        try w.print("\t{d}\t{d}\t{d}\n", .{ b[0], b[1], b[2] });
+    }
+}
+
+/// One row per homology dimension, in alpha units (A^2).
+fn writeStats(w: *std.Io.Writer, pairs: []const ztopo.persistence.Pair, config: Config) !void {
+    const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+    try w.writeAll("dim\tcount\tessential\ttotal_persistence\tmax_persistence\tmean_persistence\tmean_birth\tmean_death\tentropy\n");
+    for (ztopo.vectorize.stats(pairs, config.min_persistence), 0..) |s, dim| {
+        if (config.dim) |d| {
+            if (dim != d) continue;
+        }
+        try w.print("{d}\t{d}\t{d}", .{ dim, s.count, s.essential });
+        for ([_]f64{ s.total_persistence, s.max_persistence, s.meanPersistence(), s.mean_birth, s.mean_death, s.entropy }) |x| {
+            try w.writeByte('\t');
+            try w.printFloat(x, prec);
+        }
+        try w.writeByte('\n');
+    }
+}
+
 fn run(init: std.process.Init, config: Config) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -258,6 +412,7 @@ fn run(init: std.process.Init, config: Config) !void {
     var loaded = load(allocator, io, path, config.input) catch |err|
         fail("cannot read {s}: {s}", .{ path, @errorName(err) });
     defer loaded.deinit(allocator);
+    try loaded.restrict(allocator, config.select, config.radius);
     const atoms = loaded.atoms;
     const radii = loaded.radii;
     const unknown = loaded.unknown;
@@ -280,6 +435,10 @@ fn run(init: std.process.Init, config: Config) !void {
         var found = try ztopo.voids.findVoids(allocator, points, analysis.filtration.simplices, analysis.homology.pairs, config.level);
         defer found.deinit(allocator);
         n_voids = try writeVoids(w, atoms, found.items, config);
+    } else if (config.betti_curve) |grid| {
+        try writeBettiCurve(allocator, w, analysis.homology.pairs, grid, config);
+    } else if (config.stats) {
+        try writeStats(w, analysis.homology.pairs, config);
     } else {
         try w.writeAll("dim\tbirth\tdeath\tpersistence\tbirth_radius\tdeath_radius\tbirth_atoms\tdeath_atoms\n");
         const simplices = analysis.filtration.simplices;
@@ -325,6 +484,10 @@ fn run(init: std.process.Init, config: Config) !void {
         });
         if (config.voids) {
             std.debug.print("voids reported: {d}\n", .{n_voids});
+        } else if (config.betti_curve) |grid| {
+            std.debug.print("levels reported: {d}\n", .{grid.n});
+        } else if (config.stats) {
+            // The table is the report.
         } else {
             std.debug.print("pairs reported: H0={d} H1={d} H2={d}\n", .{ reported[0], reported[1], reported[2] });
         }
@@ -405,4 +568,39 @@ test "parseArgs: options and input path" {
 test "radiusScale is a signed square root" {
     try std.testing.expectEqual(@as(f64, 2.0), radiusScale(4.0));
     try std.testing.expectEqual(@as(f64, -3.0), radiusScale(-9.0));
+}
+
+test "Selection: allow-lists on name, element and chain" {
+    const atom: ztopo.input.Atom = .{
+        .pos = .{ 0, 0, 0 },
+        .element = "C ".*,
+        .name = "CA  ".*,
+        .resname = "ALA ".*,
+        .chain = "A   ".*,
+        .resseq = 1,
+        .icode = ' ',
+        .altloc = ' ',
+        .is_hetatm = false,
+        .serial = 1,
+    };
+    try std.testing.expect((Selection{}).matches(atom));
+    try std.testing.expect(!(Selection{}).active());
+    try std.testing.expect((Selection{ .atoms = "N,CA,C" }).matches(atom));
+    try std.testing.expect(!(Selection{ .atoms = "C" }).matches(atom));
+    try std.testing.expect((Selection{ .elements = "n,c" }).matches(atom));
+    try std.testing.expect(!(Selection{ .elements = "CA" }).matches(atom));
+    try std.testing.expect((Selection{ .chains = "B,A" }).matches(atom));
+    try std.testing.expect(!(Selection{ .atoms = "CA", .chains = "B" }).matches(atom));
+}
+
+test "parseGrid" {
+    const g = parseGrid("-2:10.5:26").?;
+    try std.testing.expectEqual(@as(f64, -2.0), g.lo);
+    try std.testing.expectEqual(@as(f64, 10.5), g.hi);
+    try std.testing.expectEqual(@as(u32, 26), g.n);
+    try std.testing.expect(parseGrid("0:1") == null);
+    try std.testing.expect(parseGrid("1:0:5") == null);
+    try std.testing.expect(parseGrid("0:1:0") == null);
+    try std.testing.expect(parseGrid("0:1:5:6") == null);
+    try std.testing.expect(parseGrid("a:1:5") == null);
 }

@@ -17,3 +17,7 @@
   inclusion-exclusion over the dual complex), total and per atom in the API.
 - Quickhull with per-facet outside sets (near-linear in practice).
 - `scripts/compare_gudhi.py` to check pairs against GUDHI.
+- `--atoms`, `--elements`, `--chains` and `--radius` to analyse atom subsets
+  such as the unweighted C-alpha complex.
+- `--stats` and `--betti-curve`: per-dimension summary statistics and Betti
+  curves of the diagram (`vectorize` module).

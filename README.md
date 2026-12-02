@@ -35,8 +35,24 @@ probe cannot leave.
 the summary; with `--probe 1.4` the area is the solvent accessible surface
 area.
 
+`--stats` and `--betti-curve LO:HI:N` write fixed-size summaries instead of
+the pairs: per-dimension count, total, maximum and mean persistence, mean
+birth and death and persistence entropy; or the Betti numbers on a grid of
+levels (`--grid-scale radius` to give the grid in Angstrom).
+
+`--atoms`, `--elements` and `--chains` restrict the atoms, and `--radius`
+replaces the van der Waals radii. The unweighted alpha complex of the C-alpha
+trace, as used by many point-cloud methods, is:
+
+```bash
+ztopo --atoms CA --radius 0 --stats structure.cif.gz
+```
+
+With radius 0 the filtration value is the squared radius of the smallest
+empty circumsphere, the same convention as GUDHI's `AlphaComplex`.
+
 Input is PDB or mmCIF (optionally gzipped), or a `.xyzr` text file with
-`x y z radius` per line. Run `ztopo --help` for the selection options
+`x y z radius` per line. Run `ztopo --help` for the other selection options
 (model, hydrogens, HETATM, water, altloc) and `--probe`.
 
 ## Scope
@@ -49,6 +65,8 @@ Done:
 - Persistent homology (H0/H1/H2) of the alpha filtration over Z/2
 - Enclosed cavities at a level, tied to their H2 pairs, with lining residues
 - Analytic volume and surface area of the union of balls
+- Atom selection by name, element and chain; summary statistics and Betti
+  curves of the diagram
 
 Planned:
 
