@@ -54,6 +54,14 @@ carrying their own triangulation.
 
 ## Open decisions
 
+- **Exact lattices still break the hull.** Cubic grids of equal balls are
+  fine up to about 30 A across (12^3 and 20^3 at 1.5 A spacing pass), but
+  wider ones fail: 20^3 at 5 A spacing loses a point and fails `verify`,
+  and 8^3 at 50 A spacing loses a point without any warning. The weight
+  perturbation cannot break coplanar ties on the hull boundary, and adding
+  a coordinate perturbation of 1e-9 A made the grids worse. Protein
+  structures have not shown this (5,870 scanned without a warning), but
+  crystal-like input needs the exact predicates below.
 - **Exact predicates.** The perturbation is a stopgap. An exact power test
   (orientation of lifted points) with symbolic perturbation would remove the
   tolerance and the warning path. `zpocket`'s semi-adaptive `orient3d` /
