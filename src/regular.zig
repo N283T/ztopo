@@ -162,6 +162,13 @@ pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const 
         l.* = .{ q[0], q[1], q[2], dot(q, q) - w + options.perturbation * jitter(i) };
         for (q) |x| extent = @max(extent, @abs(x));
     }
+    // Scale the lifted coordinate to the range of the others (qhull's Qbb).
+    // The hull is affinely invariant, but its distance tolerance grows with
+    // the largest coordinate: unscaled, a structure 300 A across has a
+    // tolerance above the perturbation and loses points again.
+    if (extent > 1.0) {
+        for (lifted) |*l| l[3] /= extent;
+    }
 
     var hull = quickhull.buildHull(allocator, lifted) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
