@@ -95,6 +95,20 @@ carrying their own triangulation.
   over the same interval but need not contain the birth edge and is a local
   minimum, often still several loops.
 
+- **Laplacians are dense.** `laplacian.zig` builds `L_k(a)` and the
+  persistent `L_k^{a,b}` as dense matrices (real coefficients, ascending
+  vertex orientation) and takes eigenvalues with Householder
+  tridiagonalisation plus implicit QL, written here to avoid a LAPACK
+  dependency. The persistent up term is the generalized Schur complement of
+  the up-Laplacian of `K_b` (Memoli, Wan, Wang), computed by eliminating the
+  k-simplices of `K_b \ K_a`, latest first, skipping numerically zero
+  pivots; only those connected to `K_a` are kept. Limits: 4000 k-simplices
+  in `K_a` (about 7 s in ReleaseFast) and 8000 in the persistent working
+  matrix, so this suits C-alpha complexes and local neighbourhoods, not
+  all-atom proteins. An eigenvalue is zero below `1e-10 * max(1, lambda_max)`;
+  zero counts match `persistence.betti` and persistent Betti numbers in the
+  tests and on random complexes up to 600 balls.
+
 ## Open decisions
 
 - **Symbolic perturbation.** Ties are broken by the numeric weight

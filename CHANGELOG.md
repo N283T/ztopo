@@ -31,3 +31,6 @@
   participation counts.
 - `--cycles`: representative cycles of H1 and H2 pairs as atom loops and
   lining residues.
+- `laplacian` module: spectra of Hodge Laplacians `L_k` at a level and of
+  persistent Laplacians `L_k^{a,b}` (dense, k = 0..2), with a built-in
+  symmetric eigenvalue solver and per-level summary statistics.
