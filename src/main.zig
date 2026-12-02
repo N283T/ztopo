@@ -24,6 +24,11 @@ const usage_text =
     \\  --raw-cycles            With --cycles: do not shorten the H1 loops
     \\  --betti-curve <LO:HI:N> Report Betti numbers at N levels from LO to HI
     \\                          instead of pairs
+    \\  --laplacian <LO:HI:N>   Report the spectrum summary of the Hodge Laplacians
+    \\                          L0, L1, L2 of the complex at N levels (dense
+    \\                          solver: for small complexes such as --atoms CA)
+    \\  --persistent            With --laplacian: persistent Laplacians between
+    \\                          consecutive levels instead
     \\  --stats                 Report per-dimension summary statistics of the
     \\                          pairs (count, total, max and mean persistence,
     \\                          mean birth and death, entropy) instead of pairs
@@ -60,6 +65,8 @@ const Config = struct {
     betti_curve: ?ztopo.vectorize.Grid = null,
     stats: bool = false,
     cycles: bool = false,
+    laplacian: ?ztopo.vectorize.Grid = null,
+    persistent: bool = false,
     raw_cycles: bool = false,
     grid_scale: GridScale = .alpha,
     select: Selection = .{},
@@ -176,6 +183,11 @@ fn parseArgs(args: []const []const u8, config: *Config) Action {
             config.cycles = true;
         } else if (eql(u8, a, "--raw-cycles")) {
             config.raw_cycles = true;
+        } else if (eql(u8, a, "--laplacian")) {
+            const v = nextValue(args, &i);
+            config.laplacian = parseGrid(v) orelse fail("invalid --laplacian, expected LO:HI:N: {s}", .{v});
+        } else if (eql(u8, a, "--persistent")) {
+            config.persistent = true;
         } else if (eql(u8, a, "--stats")) {
             config.stats = true;
         } else if (eql(u8, a, "--grid-scale")) {
@@ -205,8 +217,9 @@ fn parseArgs(args: []const []const u8, config: *Config) Action {
             config.path = a;
         }
     }
-    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles);
-    if (modes > 1) fail("--voids, --cycles, --betti-curve and --stats are exclusive", .{});
+    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles) + @intFromBool(config.laplacian != null);
+    if (modes > 1) fail("--voids, --cycles, --betti-curve, --laplacian and --stats are exclusive", .{});
+    if (config.persistent and config.laplacian == null) fail("--persistent needs --laplacian", .{});
     if (config.cycles and config.dim == 0) fail("--cycles needs --dim 1 or 2", .{});
     return .run;
 }
@@ -508,6 +521,59 @@ fn writeCycles(
     return reported;
 }
 
+/// Alpha value of a grid sample, which is given in the configured unit.
+fn gridAlpha(grid: ztopo.vectorize.Grid, i: usize, scale: GridScale) f64 {
+    const x = grid.at(i);
+    return if (scale == .radius) x * @abs(x) else x;
+}
+
+/// One row per level and dimension: the size of the Laplacian, its number
+/// of zero eigenvalues (the Betti number, or the persistent Betti number
+/// with --persistent) and statistics of the non-zero eigenvalues.
+fn writeLaplacian(
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    simplices: []const ztopo.persistence.Simplex,
+    grid: ztopo.vectorize.Grid,
+    config: Config,
+) !void {
+    const lap = ztopo.laplacian;
+    const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+    const head = if (config.persistent) "alpha\talpha_to\t" else "alpha\tradius\t";
+    try w.print("{s}dim\tsize\tzeros\tnonzero\tmin\tmax\tmean\tstd\tmedian\tsum_squares\n", .{head});
+    const rows: usize = if (config.persistent) grid.n - 1 else grid.n;
+    for (0..rows) |i| {
+        const a = gridAlpha(grid, i, config.grid_scale);
+        const b = if (config.persistent) gridAlpha(grid, i + 1, config.grid_scale) else a;
+        for (0..3) |k| {
+            if (config.dim) |d| {
+                if (k != d) continue;
+            }
+            var spec = (if (config.persistent)
+                lap.persistentSpectrum(allocator, simplices, @intCast(k), a, b)
+            else
+                lap.spectrum(allocator, simplices, @intCast(k), a)) catch |err| switch (err) {
+                error.TooLarge => fail(
+                    "the Laplacian of dimension {d} at alpha={d} is too large for the dense solver (limit {d} simplices); select fewer atoms (e.g. --atoms CA), lower the level or use --dim",
+                    .{ k, b, lap.max_dimension },
+                ),
+                else => |e| return e,
+            };
+            defer spec.deinit(allocator);
+            const s = lap.summarize(spec.values, lap.default_zero_tol);
+            try w.printFloat(a, prec);
+            try w.writeByte('\t');
+            try w.printFloat(if (config.persistent) b else radiusScale(a), prec);
+            try w.print("\t{d}\t{d}\t{d}\t{d}", .{ k, spec.values.len, s.zeros, s.nonzero });
+            for ([_]f64{ s.min, s.max, s.mean, s.std, s.median, s.sum_squares }) |x| {
+                try w.writeByte('\t');
+                try w.printFloat(x, prec);
+            }
+            try w.writeByte('\n');
+        }
+    }
+}
+
 /// One row per homology dimension, in alpha units (A^2).
 fn writeStats(w: *std.Io.Writer, pairs: []const ztopo.persistence.Pair, config: Config) !void {
     const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
@@ -564,6 +630,8 @@ fn run(init: std.process.Init, config: Config) !void {
         try writeBettiCurve(allocator, w, analysis.homology.pairs, grid, config);
     } else if (config.stats) {
         try writeStats(w, analysis.homology.pairs, config);
+    } else if (config.laplacian) |grid| {
+        try writeLaplacian(allocator, w, analysis.filtration.simplices, grid, config);
     } else if (config.cycles) {
         reported = try writeCycles(allocator, w, atoms, points, analysis, config);
     } else {
@@ -613,7 +681,7 @@ fn run(init: std.process.Init, config: Config) !void {
             std.debug.print("voids reported: {d}\n", .{n_voids});
         } else if (config.betti_curve) |grid| {
             std.debug.print("levels reported: {d}\n", .{grid.n});
-        } else if (config.stats) {
+        } else if (config.stats or config.laplacian != null) {
             // The table is the report.
         } else {
             std.debug.print("pairs reported: H0={d} H1={d} H2={d}\n", .{ reported[0], reported[1], reported[2] });
@@ -737,4 +805,11 @@ test "parseArgs: cycle options" {
     _ = parseArgs(&.{ "ztopo", "--cycles", "--raw-cycles", "--dim", "1", "--min-persistence", "2", "a.pdb" }, &config);
     try std.testing.expect(config.cycles and config.raw_cycles);
     try std.testing.expectEqual(@as(?u8, 1), config.dim);
+}
+
+test "gridAlpha: radius grids are signed squares" {
+    const grid: ztopo.vectorize.Grid = .{ .lo = -2.0, .hi = 2.0, .n = 3 };
+    try std.testing.expectEqual(@as(f64, -4.0), gridAlpha(grid, 0, .radius));
+    try std.testing.expectEqual(@as(f64, 4.0), gridAlpha(grid, 2, .radius));
+    try std.testing.expectEqual(@as(f64, 2.0), gridAlpha(grid, 2, .alpha));
 }

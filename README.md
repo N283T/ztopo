@@ -42,6 +42,17 @@ keep them as reduced); they are representatives, not the shortest ones.
 ztopo --cycles --dim 1 --min-persistence 6 structure.cif.gz
 ```
 
+`--laplacian LO:HI:N` summarises the spectra of the Hodge Laplacians L0, L1
+and L2 of the complex at each level: the number of zero eigenvalues (the Betti
+number) and the minimum, maximum, mean, standard deviation, median and sum of
+squares of the others. `--persistent` gives the persistent Laplacians between
+consecutive levels instead. The solver is dense, so this is for complexes of
+up to a few thousand simplices per dimension, such as a C-alpha trace:
+
+```bash
+ztopo --atoms CA --radius 0 --laplacian 2:8:4 --grid-scale radius structure.cif.gz
+```
+
 `--measure` adds the exact volume and surface area of the union of balls to
 the summary; with `--probe 1.4` the area is the solvent accessible surface
 area.
@@ -77,12 +88,14 @@ Done:
 - Enclosed cavities at a level, tied to their H2 pairs, with lining residues
 - Analytic volume and surface area of the union of balls
 - Representative cycles for H1 and H2 pairs
+- Hodge and persistent Laplacian spectra (dense solver)
 - Atom selection by name, element and chain; summary statistics and Betti
   curves of the diagram
 
 Planned:
 
-- Hodge and persistent Laplacian spectra
+- Sparse eigenvalue solver so that Laplacian spectra scale to all atoms
+- Symbolic perturbation instead of the numeric tie-breaker
 
 ## Validation
 
