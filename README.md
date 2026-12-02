@@ -26,6 +26,11 @@ itself, negative values shrink the atoms and positive values grow them.
 `*_radius` is the signed square root of alpha. `birth_atoms` and `death_atoms`
 are the simplices that create and destroy the class.
 
+`--voids` lists the enclosed cavities at `--level` (default 0) instead: the
+empty tetrahedra of each void, their volume, the persistence pair of the void
+and the lining residues. With `--probe 1.4` these are the cavities a water
+probe cannot leave.
+
 Input is PDB or mmCIF (optionally gzipped), or a `.xyzr` text file with
 `x y z radius` per line. Run `ztopo --help` for the selection options
 (model, hydrogens, HETATM, water, altloc) and `--probe`.
@@ -38,11 +43,11 @@ Done:
   probe-inflated radii
 - Weighted alpha complex and alpha filtration
 - Persistent homology (H0/H1/H2) of the alpha filtration over Z/2
+- Enclosed cavities at a level, tied to their H2 pairs, with lining residues
 
 Planned:
 
-- Cavities (long-lived H2) and tunnels/loops (H1) as features with their
-  contributing atoms
+- Tunnels/loops (H1) as features with representative cycles
 - Alpha-shape measures: exact union-of-balls volume and area
 - Exact predicates
 

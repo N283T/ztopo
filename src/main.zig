@@ -17,6 +17,8 @@ const usage_text =
     \\  --probe <A>             Probe radius added to every atom [0]
     \\  --min-persistence <A2>  Drop pairs with death - birth <= this [0]
     \\  --dim <0|1|2>           Only report this homology dimension
+    \\  --voids                 Report enclosed cavities at --level instead of pairs
+    \\  --level <A2>            Alpha level for --voids and the summary [0]
     \\  --model <N>             Model number to read [1]
     \\  --hydrogens             Keep hydrogen atoms
     \\  --no-hetatm             Drop HETATM records
@@ -35,6 +37,8 @@ const Config = struct {
     min_persistence: f64 = 0.0,
     dim: ?u8 = null,
     quiet: bool = false,
+    voids: bool = false,
+    level: f64 = 0.0,
     precision: u8 = 4,
     input: ztopo.input.Options = .{},
 };
@@ -95,6 +99,10 @@ fn parseArgs(args: []const []const u8, config: *Config) Action {
                 .all
             else
                 fail("invalid --altloc: {s}", .{v});
+        } else if (eql(u8, a, "--voids")) {
+            config.voids = true;
+        } else if (eql(u8, a, "--level")) {
+            config.level = parseFloat(a, nextValue(args, &i));
         } else if (eql(u8, a, "--precision")) {
             const v = nextValue(args, &i);
             config.precision = std.fmt.parseInt(u8, v, 10) catch fail("invalid --precision: {s}", .{v});
@@ -198,6 +206,46 @@ fn parseXyzr(allocator: std.mem.Allocator, bytes: []const u8) !Loaded {
     return .{ .atoms = atoms_owned, .radii = try radii.toOwnedSlice(allocator), .unknown = 0 };
 }
 
+/// Returns the number of voids written.
+fn writeVoids(w: *std.Io.Writer, atoms: []const ztopo.input.Atom, voids: []const ztopo.voids.Void, config: Config) !usize {
+    const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+    var written: usize = 0;
+    try w.writeAll("void\ttetrahedra\ttet_volume\tbirth\tdeath\tatoms\tresidues\n");
+    for (voids) |v| {
+        if (!(v.death - v.birth > config.min_persistence)) continue;
+        written += 1;
+        try w.print("{d}\t{d}\t", .{ written, v.tetrahedra });
+        for ([_]f64{ v.tet_volume, v.birth, v.death }) |x| {
+            try w.printFloat(x, prec);
+            try w.writeByte('\t');
+        }
+        try w.print("{d}\t", .{v.atoms.len});
+        // Lining residues in atom order, each listed once.
+        var first = true;
+        for (v.atoms, 0..) |ai, k| {
+            const a = atoms[ai];
+            var seen = false;
+            for (v.atoms[0..k]) |bi| {
+                const b = atoms[bi];
+                if (b.resseq == a.resseq and b.icode == a.icode and std.mem.eql(u8, &b.chain, &a.chain)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try w.print("{s}:{s}{d}", .{
+                std.mem.trimEnd(u8, &a.chain, " "),
+                std.mem.trimEnd(u8, &a.resname, " "),
+                a.resseq,
+            });
+        }
+        try w.writeByte('\n');
+    }
+    return written;
+}
+
 fn run(init: std.process.Init, config: Config) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -222,50 +270,60 @@ fn run(init: std.process.Init, config: Config) !void {
     var buffer: [64 * 1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &buffer);
     const w = &stdout.interface;
-    try w.writeAll("dim\tbirth\tdeath\tpersistence\tbirth_radius\tdeath_radius\tbirth_atoms\tdeath_atoms\n");
-    const simplices = analysis.filtration.simplices;
     var reported: [3]usize = .{ 0, 0, 0 };
-    for (analysis.homology.pairs) |p| {
-        if (p.dim > 2) continue;
-        if (config.dim) |d| {
-            if (p.dim != d) continue;
-        }
-        if (!(p.death - p.birth > config.min_persistence)) continue;
-        reported[p.dim] += 1;
-        const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
-        try w.print("{d}\t", .{p.dim});
-        const death_radius = if (p.isEssential()) std.math.inf(f64) else radiusScale(p.death);
-        for ([_]f64{ p.birth, p.death, p.death - p.birth, radiusScale(p.birth), death_radius }) |x| {
-            if (std.math.isInf(x)) try w.writeAll("inf") else try w.printFloat(x, prec);
+    var n_voids: usize = 0;
+    if (config.voids) {
+        var found = try ztopo.voids.findVoids(allocator, points, analysis.filtration.simplices, analysis.homology.pairs, config.level);
+        defer found.deinit(allocator);
+        n_voids = try writeVoids(w, atoms, found.items, config);
+    } else {
+        try w.writeAll("dim\tbirth\tdeath\tpersistence\tbirth_radius\tdeath_radius\tbirth_atoms\tdeath_atoms\n");
+        const simplices = analysis.filtration.simplices;
+        for (analysis.homology.pairs) |p| {
+            if (p.dim > 2) continue;
+            if (config.dim) |d| {
+                if (p.dim != d) continue;
+            }
+            if (!(p.death - p.birth > config.min_persistence)) continue;
+            reported[p.dim] += 1;
+            const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+            try w.print("{d}\t", .{p.dim});
+            const death_radius = if (p.isEssential()) std.math.inf(f64) else radiusScale(p.death);
+            for ([_]f64{ p.birth, p.death, p.death - p.birth, radiusScale(p.birth), death_radius }) |x| {
+                if (std.math.isInf(x)) try w.writeAll("inf") else try w.printFloat(x, prec);
+                try w.writeByte('\t');
+            }
+            try writeAtoms(w, atoms, simplices[p.birth_simplex]);
             try w.writeByte('\t');
+            if (p.isEssential()) {
+                try w.writeByte('-');
+            } else {
+                try writeAtoms(w, atoms, simplices[p.death_simplex]);
+            }
+            try w.writeByte('\n');
         }
-        try writeAtoms(w, atoms, simplices[p.birth_simplex]);
-        try w.writeByte('\t');
-        if (p.isEssential()) {
-            try w.writeByte('-');
-        } else {
-            try writeAtoms(w, atoms, simplices[p.death_simplex]);
-        }
-        try w.writeByte('\n');
     }
     try w.flush();
 
     if (!config.quiet) {
         const c = analysis.filtration.counts;
-        const b = analysis.betti(0.0);
+        const b = analysis.betti(config.level);
         std.debug.print(
             \\atoms: {d} ({d} redundant, {d} with unknown element)
             \\complex: {d} vertices, {d} edges, {d} triangles, {d} tetrahedra
-            \\betti at alpha=0: b0={d} b1={d} b2={d}
-            \\pairs reported: H0={d} H1={d} H2={d}
+            \\betti at alpha={d}: b0={d} b1={d} b2={d}
             \\
         , .{
             atoms.len,    analysis.triangulation.redundant.len, unknown,
             c.vertices,   c.edges,                              c.triangles,
-            c.tetrahedra, b[0],                                 b[1],
-            b[2],         reported[0],                          reported[1],
-            reported[2],
+            c.tetrahedra, config.level,                         b[0],
+            b[1],         b[2],
         });
+        if (config.voids) {
+            std.debug.print("voids reported: {d}\n", .{n_voids});
+        } else {
+            std.debug.print("pairs reported: H0={d} H1={d} H2={d}\n", .{ reported[0], reported[1], reported[2] });
+        }
         const r = analysis.report;
         if (!r.ok()) {
             std.debug.print(

@@ -60,9 +60,12 @@ carrying their own triangulation.
 - **Hull scaling.** The Quickhull main loop rescans all points per
   iteration (quadratic). 17k atoms take about a second; 100k+ will need
   outside-set lists per facet.
-- **Features.** Mapping long-lived H2/H1 classes to cavities and tunnels
-  with representative cycles is not started; pairs currently report only
-  the birth and death simplices.
+- **Features.** Voids at a level are the components of empty tetrahedra
+  that do not reach the hull boundary (`voids.zig`); their count equals b2
+  and each maps to its H2 pair through its last tetrahedron. Reported volume
+  is that of the tetrahedra, not the empty space. H1 classes (tunnels,
+  loops) only report their birth and death simplices; representative cycles
+  are not started.
 
 ## Validation
 

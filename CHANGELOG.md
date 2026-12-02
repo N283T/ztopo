@@ -12,4 +12,5 @@
 - PDB/mmCIF input (gzip, model, altloc, hydrogen, HETATM and water policies),
   `.xyzr` input, and element van der Waals radii.
 - CLI writing persistence pairs as TSV with the birth and death atoms.
+- `--voids`: enclosed cavities at `--level` with lining residues.
 - `scripts/compare_gudhi.py` to check pairs against GUDHI.
