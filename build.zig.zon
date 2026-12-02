@@ -1,0 +1,7 @@
+.{
+    .name = .ztopo,
+    .version = "0.0.1",
+    .fingerprint = 0x20a4b19a81960913,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "CHANGELOG.md", "DESIGN.md", "LICENSE" },
+}
