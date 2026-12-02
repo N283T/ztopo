@@ -28,20 +28,41 @@ carrying their own triangulation.
 6. **Features.** Map long-lived H2 classes to cavities and H1 classes to
    tunnels/loops, with representative atoms.
 
+## Decisions
+
+- **Triangulation lives here.** `quickhull4d.zig` was ported from `zpocket`;
+  `zpocket` can later depend on `ztopo` for it.
+- **Tie-breaking by weight perturbation.** The hull is floating point with
+  qhull-style tolerances, which drops points that sit exactly on a shared
+  orthosphere (a Fibonacci shell of equal balls collapsed to four
+  tetrahedra). Each weight is therefore perturbed by a deterministic
+  per-index amount of at most 1e-7 A^2 before lifting. Perturbing only the
+  lifted coordinate keeps the result a regular triangulation of nearby
+  weights, and filtration values are still computed from the original
+  weights. `regular.verify` checks local regularity afterwards and the CLI
+  warns when it fails.
+- **Filtration convention.** GUDHI's: a vertex is born at `-w`, an
+  unattached simplex at the power of its smallest orthogonal sphere, an
+  attached one with its earliest coface.
+- **Output format.** TSV persistence pairs first; JSON when consumers need it.
+
 ## Open decisions
 
-- **Reuse of `zpocket`.** ZBioKit tools may now import each other. Decide
-  whether to depend on `zpocket`'s `quickhull4d.zig` / `predicates.zig`
-  directly, or move the triangulation here and later make `zpocket` depend on
-  `ztopo`. The second option fits the goal above.
-- **Robustness.** AFDB and idealized geometry produce cospherical and
-  coplanar configurations. Decide between exact/adaptive predicates
-  (Shewchuk-style; `zpocket` already has semi-adaptive `orient3d`/`insphere`)
-  plus symbolic perturbation, versus coordinate jitter. Spurious simplices
-  become spurious homology, so this matters more here than for SASA.
-- **Weighted predicates.** Regular triangulation needs an orientation test on
-  lifted points (power test), not plain `insphere`.
-- **Output format.** TSV persistence pairs first; JSON when consumers need it.
+- **Exact predicates.** The perturbation is a stopgap. An exact power test
+  (orientation of lifted points) with symbolic perturbation would remove the
+  tolerance and the warning path. `zpocket`'s semi-adaptive `orient3d` /
+  `insphere` are not ported yet because the hull does not use them.
+- **Lower-dimensional input.** Coplanar or collinear atoms (and fewer than
+  five atoms) are rejected with `DegenerateInput`.
+- **Attachment tests are floating point.** A simplex whose opposite vertex
+  lies within rounding of its orthosphere may be classified either way; the
+  value then differs only by rounding, but the birth/death simplex can.
+- **Hull scaling.** The Quickhull main loop rescans all points per
+  iteration (quadratic). 17k atoms take about a second; 100k+ will need
+  outside-set lists per facet.
+- **Features.** Mapping long-lived H2/H1 classes to cavities and tunnels
+  with representative cycles is not started; pairs currently report only
+  the birth and death simplices.
 
 ## Validation
 
