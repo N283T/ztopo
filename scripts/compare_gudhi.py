@@ -90,28 +90,30 @@ def ztopo_pairs(binary: str, balls: np.ndarray) -> list[tuple[int, float, float]
 
 
 def compare(a, b, min_persistence: float, tol: float) -> tuple[bool, str]:
+    """Bottleneck distance per dimension; essential classes compared by birth."""
     ok = True
     notes = []
     for dim in range(3):
-        xs = sorted(
-            (p[1], p[2]) for p in a if p[0] == dim and p[2] - p[1] > min_persistence
-        )
-        ys = sorted(
-            (p[1], p[2]) for p in b if p[0] == dim and p[2] - p[1] > min_persistence
-        )
         worst = 0.0
-        if len(xs) != len(ys):
-            ok = False
+        diagrams = []
+        for pairs in (a, b):
+            kept = [
+                (p[1], p[2])
+                for p in pairs
+                if p[0] == dim and p[2] - p[1] > min_persistence
+            ]
+            finite = np.array([p for p in kept if not np.isinf(p[1])]).reshape(-1, 2)
+            essential = sorted(p[0] for p in kept if np.isinf(p[1]))
+            diagrams.append((finite, essential, len(kept)))
+        (fa, ea, na), (fb, eb, nb) = diagrams
+        if len(ea) != len(eb):
+            worst = np.inf
         else:
-            for (b1, d1), (b2, d2) in zip(xs, ys):
-                worst = max(worst, abs(b1 - b2))
-                if np.isinf(d1) != np.isinf(d2):
-                    worst = np.inf
-                elif not np.isinf(d1):
-                    worst = max(worst, abs(d1 - d2))
-            if worst > tol:
-                ok = False
-        notes.append(f"H{dim}: gudhi={len(xs)} ztopo={len(ys)} maxdiff={worst:.2e}")
+            worst = max([abs(x - y) for x, y in zip(ea, eb)], default=0.0)
+            worst = max(worst, gudhi.bottleneck_distance(fa, fb))
+        if na != nb or worst > tol:
+            ok = False
+        notes.append(f"H{dim}: gudhi={na} ztopo={nb} bottleneck={worst:.2e}")
     return ok, "  ".join(notes)
 
 
