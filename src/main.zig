@@ -1,46 +1,302 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const ztopo = @import("ztopo");
 
-fn printStdout(comptime format: []const u8, args: anytype) void {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var buffer: [4 * 1024]u8 = undefined;
-    var writer = std.Io.File.stdout().writer(io, &buffer);
-    writer.interface.print(format, args) catch std.process.exit(1);
-    writer.interface.flush() catch std.process.exit(1);
+const usage_text =
+    \\ztopo {s} — weighted alpha complexes and persistent homology for structures
+    \\
+    \\USAGE:
+    \\  ztopo [OPTIONS] <structure.pdb|structure.cif[.gz]|balls.xyzr>
+    \\
+    \\Writes persistence pairs as TSV to stdout and a summary to stderr.
+    \\Filtration values are alpha in Angstrom^2: at level alpha each atom is a
+    \\ball of squared radius (r_vdw + probe)^2 + alpha, so alpha = 0 is the
+    \\molecule itself. A .xyzr file is plain text with "x y z radius" per line.
+    \\
+    \\OPTIONS:
+    \\  --probe <A>             Probe radius added to every atom [0]
+    \\  --min-persistence <A2>  Drop pairs with death - birth <= this [0]
+    \\  --dim <0|1|2>           Only report this homology dimension
+    \\  --model <N>             Model number to read [1]
+    \\  --hydrogens             Keep hydrogen atoms
+    \\  --no-hetatm             Drop HETATM records
+    \\  --water                 Keep water
+    \\  --altloc <first|occupancy|all>  Alternate location policy [first]
+    \\  --precision <N>         Decimal places in the output [4]
+    \\  --quiet                 No summary on stderr
+    \\  -h, --help              Show help
+    \\  -V, --version           Show version
+    \\
+;
+
+const Config = struct {
+    path: ?[]const u8 = null,
+    probe: f64 = 0.0,
+    min_persistence: f64 = 0.0,
+    dim: ?u8 = null,
+    quiet: bool = false,
+    precision: u8 = 4,
+    input: ztopo.input.Options = .{},
+};
+
+fn fail(comptime format: []const u8, args: anytype) noreturn {
+    std.debug.print("Error: " ++ format ++ "\n", args);
+    std.process.exit(2);
 }
 
-fn usage() void {
-    printStdout(
-        \\ztopo {s} — weighted alpha complexes and persistent homology for structures
-        \\
-        \\USAGE:
-        \\  ztopo [OPTIONS] <structure.pdb|structure.cif>
-        \\
-        \\OPTIONS:
-        \\  -h, --help       Show help
-        \\  -V, --version    Show version
-        \\
-        \\Analysis commands are not implemented yet; see DESIGN.md.
-        \\
-    , .{build_options.version});
+fn nextValue(args: []const []const u8, i: *usize) []const u8 {
+    if (i.* + 1 >= args.len) fail("option {s} needs a value", .{args[i.*]});
+    i.* += 1;
+    return args[i.*];
 }
 
-pub fn main(init: std.process.Init) void {
-    const args = init.minimal.args.toSlice(init.arena.allocator()) catch {
-        std.debug.print("Error: cannot read arguments\n", .{});
-        std.process.exit(2);
-    };
-    if (args.len < 2) {
-        usage();
-        return;
+fn parseFloat(flag: []const u8, text: []const u8) f64 {
+    const v = std.fmt.parseFloat(f64, text) catch fail("invalid number for {s}: {s}", .{ flag, text });
+    if (!std.math.isFinite(v)) fail("invalid number for {s}: {s}", .{ flag, text });
+    return v;
+}
+
+const Action = enum { run, help, version };
+
+fn parseArgs(args: []const []const u8, config: *Config) Action {
+    const eql = std.mem.eql;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (eql(u8, a, "-h") or eql(u8, a, "--help")) return .help;
+        if (eql(u8, a, "-V") or eql(u8, a, "--version")) return .version;
+        if (eql(u8, a, "--probe")) {
+            config.probe = parseFloat(a, nextValue(args, &i));
+            if (config.probe < 0.0) fail("--probe must not be negative", .{});
+        } else if (eql(u8, a, "--min-persistence")) {
+            config.min_persistence = parseFloat(a, nextValue(args, &i));
+        } else if (eql(u8, a, "--dim")) {
+            const v = nextValue(args, &i);
+            const d = std.fmt.parseInt(u8, v, 10) catch fail("invalid --dim: {s}", .{v});
+            if (d > 2) fail("--dim must be 0, 1 or 2", .{});
+            config.dim = d;
+        } else if (eql(u8, a, "--model")) {
+            const v = nextValue(args, &i);
+            config.input.model = std.fmt.parseInt(u32, v, 10) catch fail("invalid --model: {s}", .{v});
+            if (config.input.model == 0) fail("--model is 1-based", .{});
+        } else if (eql(u8, a, "--hydrogens")) {
+            config.input.include_hydrogens = true;
+        } else if (eql(u8, a, "--no-hetatm")) {
+            config.input.include_hetatm = false;
+        } else if (eql(u8, a, "--water")) {
+            config.input.include_water = true;
+        } else if (eql(u8, a, "--altloc")) {
+            const v = nextValue(args, &i);
+            config.input.altloc = if (eql(u8, v, "first"))
+                .first
+            else if (eql(u8, v, "occupancy"))
+                .highest_occupancy
+            else if (eql(u8, v, "all"))
+                .all
+            else
+                fail("invalid --altloc: {s}", .{v});
+        } else if (eql(u8, a, "--precision")) {
+            const v = nextValue(args, &i);
+            config.precision = std.fmt.parseInt(u8, v, 10) catch fail("invalid --precision: {s}", .{v});
+            if (config.precision > 17) fail("--precision must be at most 17", .{});
+        } else if (eql(u8, a, "--quiet")) {
+            config.quiet = true;
+        } else if (a.len > 1 and a[0] == '-') {
+            fail("unknown option {s}", .{a});
+        } else if (config.path != null) {
+            fail("more than one input file", .{});
+        } else {
+            config.path = a;
+        }
     }
-    const first = args[1];
-    if (std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help")) {
-        usage();
-    } else if (std.mem.eql(u8, first, "-V") or std.mem.eql(u8, first, "--version")) {
-        printStdout("ztopo {s}\n", .{build_options.version});
-    } else {
-        usage();
+    return .run;
+}
+
+/// Signed square root: the radius scale of an alpha value.
+fn radiusScale(alpha_value: f64) f64 {
+    return if (alpha_value < 0.0) -@sqrt(-alpha_value) else @sqrt(alpha_value);
+}
+
+fn writeAtoms(w: *std.Io.Writer, atoms: []const ztopo.input.Atom, simplex: ztopo.persistence.Simplex) !void {
+    for (simplex.vertices[0 .. simplex.dim + 1], 0..) |v, k| {
+        if (k > 0) try w.writeByte(',');
+        const a = atoms[v];
+        try w.print("{s}:{s}{d}:{s}", .{
+            std.mem.trimEnd(u8, &a.chain, " "),
+            std.mem.trimEnd(u8, &a.resname, " "),
+            a.resseq,
+            std.mem.trimEnd(u8, &a.name, " "),
+        });
+    }
+}
+
+const Loaded = struct {
+    atoms: []ztopo.input.Atom,
+    radii: []f64,
+    unknown: usize,
+
+    fn deinit(self: *Loaded, allocator: std.mem.Allocator) void {
+        allocator.free(self.atoms);
+        allocator.free(self.radii);
+    }
+};
+
+/// Structure files get van der Waals radii by element. A `.xyzr` file is
+/// plain text with `x y z radius` per line (`#` starts a comment).
+fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8, options: ztopo.input.Options) !Loaded {
+    if (std.mem.endsWith(u8, path, ".xyzr")) {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
+        defer allocator.free(bytes);
+        return parseXyzr(allocator, bytes);
+    }
+    var structure = try ztopo.input.readFile(allocator, io, path, options);
+    errdefer structure.deinit(allocator);
+    const radii = try allocator.alloc(f64, structure.atoms.len);
+    var unknown: usize = 0;
+    for (structure.atoms, radii) |a, *r| {
+        const rad = ztopo.radii.vdwRadius(a.element);
+        if (!rad.known) unknown += 1;
+        r.* = rad.radius;
+    }
+    return .{ .atoms = structure.atoms, .radii = radii, .unknown = unknown };
+}
+
+fn parseXyzr(allocator: std.mem.Allocator, bytes: []const u8) !Loaded {
+    var atoms: std.ArrayList(ztopo.input.Atom) = .empty;
+    errdefer atoms.deinit(allocator);
+    var radii: std.ArrayList(f64) = .empty;
+    errdefer radii.deinit(allocator);
+    var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
+    while (lines.next()) |raw| {
+        const line = if (std.mem.indexOfScalar(u8, raw, '#')) |h| raw[0..h] else raw;
+        var fields = std.mem.tokenizeAny(u8, line, " \t,");
+        var v: [4]f64 = undefined;
+        var n: usize = 0;
+        while (fields.next()) |f| : (n += 1) {
+            if (n == 4) return error.InvalidXyzr;
+            v[n] = std.fmt.parseFloat(f64, f) catch return error.InvalidXyzr;
+        }
+        if (n == 0) continue;
+        if (n != 4 or v[3] < 0.0) return error.InvalidXyzr;
+        const serial: u32 = @intCast(atoms.items.len + 1);
+        try atoms.append(allocator, .{
+            .pos = .{ v[0], v[1], v[2] },
+            .element = "X ".*,
+            .name = "P   ".*,
+            .resname = "PT  ".*,
+            .chain = "    ".*,
+            .resseq = @intCast(serial),
+            .icode = ' ',
+            .altloc = ' ',
+            .is_hetatm = true,
+            .serial = serial,
+        });
+        try radii.append(allocator, v[3]);
+    }
+    const atoms_owned = try atoms.toOwnedSlice(allocator);
+    errdefer allocator.free(atoms_owned);
+    return .{ .atoms = atoms_owned, .radii = try radii.toOwnedSlice(allocator), .unknown = 0 };
+}
+
+fn run(init: std.process.Init, config: Config) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+    const path = config.path.?;
+
+    var loaded = load(allocator, io, path, config.input) catch |err|
+        fail("cannot read {s}: {s}", .{ path, @errorName(err) });
+    defer loaded.deinit(allocator);
+    const atoms = loaded.atoms;
+    const radii = loaded.radii;
+    const unknown = loaded.unknown;
+    if (atoms.len < 5) fail("{s}: only {d} atoms selected, need at least 5", .{ path, atoms.len });
+
+    const points = try allocator.alloc(ztopo.Vec3, atoms.len);
+    defer allocator.free(points);
+    for (atoms, points) |a, *p| p.* = a.pos;
+
+    var analysis = ztopo.analyze(allocator, points, radii, config.probe) catch |err|
+        fail("{s}: analysis failed: {s}", .{ path, @errorName(err) });
+    defer analysis.deinit(allocator);
+
+    var buffer: [64 * 1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &buffer);
+    const w = &stdout.interface;
+    try w.writeAll("dim\tbirth\tdeath\tpersistence\tbirth_radius\tdeath_radius\tbirth_atoms\tdeath_atoms\n");
+    const simplices = analysis.filtration.simplices;
+    var reported: [3]usize = .{ 0, 0, 0 };
+    for (analysis.homology.pairs) |p| {
+        if (p.dim > 2) continue;
+        if (config.dim) |d| {
+            if (p.dim != d) continue;
+        }
+        if (!(p.death - p.birth > config.min_persistence)) continue;
+        reported[p.dim] += 1;
+        const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+        try w.print("{d}\t", .{p.dim});
+        const death_radius = if (p.isEssential()) std.math.inf(f64) else radiusScale(p.death);
+        for ([_]f64{ p.birth, p.death, p.death - p.birth, radiusScale(p.birth), death_radius }) |x| {
+            if (std.math.isInf(x)) try w.writeAll("inf") else try w.printFloat(x, prec);
+            try w.writeByte('\t');
+        }
+        try writeAtoms(w, atoms, simplices[p.birth_simplex]);
+        try w.writeByte('\t');
+        if (p.isEssential()) {
+            try w.writeByte('-');
+        } else {
+            try writeAtoms(w, atoms, simplices[p.death_simplex]);
+        }
+        try w.writeByte('\n');
+    }
+    try w.flush();
+
+    if (!config.quiet) {
+        const c = analysis.filtration.counts;
+        const b = analysis.betti(0.0);
+        std.debug.print(
+            \\atoms: {d} ({d} redundant, {d} with unknown element)
+            \\complex: {d} vertices, {d} edges, {d} triangles, {d} tetrahedra
+            \\betti at alpha=0: b0={d} b1={d} b2={d}
+            \\pairs reported: H0={d} H1={d} H2={d}
+            \\
+        , .{
+            atoms.len,    analysis.triangulation.redundant.len, unknown,
+            c.vertices,   c.edges,                              c.triangles,
+            c.tetrahedra, b[0],                                 b[1],
+            b[2],         reported[0],                          reported[1],
+            reported[2],
+        });
+        const r = analysis.report;
+        if (!r.ok()) {
+            std.debug.print(
+                "Warning: triangulation check failed ({d} non-manifold, {d} overlapping, {d} irregular faces; worst excess {e:.2}). Results may contain spurious classes.\n",
+                .{ r.non_manifold_faces, r.overlapping_pairs, r.irregular_faces, r.worst_excess },
+            );
+        }
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    const args_z = try init.minimal.args.toSlice(init.arena.allocator());
+    const args: []const []const u8 = @ptrCast(args_z);
+
+    var config: Config = .{};
+    const action = parseArgs(args, &config);
+    if (action == .run and config.path == null) {
+        std.debug.print(usage_text, .{build_options.version});
         std.process.exit(2);
+    }
+    switch (action) {
+        .run => try run(init, config),
+        .help, .version => {
+            var buffer: [4096]u8 = undefined;
+            var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+            if (action == .help) {
+                try stdout.interface.print(usage_text, .{build_options.version});
+            } else {
+                try stdout.interface.print("ztopo {s}\n", .{build_options.version});
+            }
+            try stdout.interface.flush();
+        },
     }
 }
