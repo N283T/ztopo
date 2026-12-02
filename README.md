@@ -4,8 +4,9 @@ Weighted alpha complexes and persistent homology for biomolecular structures,
 written in Zig. Part of the [ZBioKit](https://github.com/N283T) family.
 
 > Status: early. The pipeline runs end to end and matches GUDHI on the
-> structures tried so far, but the triangulation is floating point with a
-> tie-breaking perturbation, not exact. See [DESIGN.md](DESIGN.md).
+> structures tried so far. The triangulation uses exact predicates with a
+> small numeric weight perturbation as the tie-breaker; the alpha values
+> themselves are floating point. See [DESIGN.md](DESIGN.md).
 
 ## Usage
 
@@ -71,7 +72,6 @@ Done:
 Planned:
 
 - Tunnels/loops (H1) as features with representative cycles
-- Exact predicates
 
 ## Validation
 
