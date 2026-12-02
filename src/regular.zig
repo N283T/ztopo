@@ -122,8 +122,26 @@ pub fn orthoSphere(pts: []const Vec3, ws: []const f64) ?OrthoSphere {
     };
 }
 
+pub const Options = struct {
+    /// Amplitude (Angstrom^2) of a deterministic per-point perturbation of the
+    /// weights, used to break cospherical ties. Without it, the tolerance-based
+    /// hull drops points that sit exactly on a shared orthosphere. The result
+    /// is the regular triangulation of weights within this distance of the
+    /// input. Set to 0 to disable.
+    perturbation: f64 = 1e-7,
+};
+
+/// Uniform value in [-1, 1) from a point index (splitmix64).
+fn jitter(i: usize) f64 {
+    var z: u64 = @as(u64, i) +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z ^= z >> 31;
+    return @as(f64, @floatFromInt(z >> 11)) / @as(f64, 1 << 52) - 1.0;
+}
+
 /// Regular triangulation of `points` with `weights` (same length).
-pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const f64) Error!Triangulation {
+pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const f64, options: Options) Error!Triangulation {
     const n = points.len;
     if (n != weights.len or n < 5) return error.InsufficientPoints;
 
@@ -139,9 +157,9 @@ pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const 
     const lifted = try allocator.alloc(quickhull.Vec4, n);
     defer allocator.free(lifted);
     var extent: f64 = 0.0;
-    for (points, weights, lifted) |p, w, *l| {
+    for (points, weights, lifted, 0..) |p, w, *l, i| {
         const q = sub(p, c);
-        l.* = .{ q[0], q[1], q[2], dot(q, q) - w };
+        l.* = .{ q[0], q[1], q[2], dot(q, q) - w + options.perturbation * jitter(i) };
         for (q) |x| extent = @max(extent, @abs(x));
     }
 
@@ -336,7 +354,7 @@ test "triangulate: random unweighted points are Delaunay" {
     const ws: [200]f64 = @splat(0.0);
     for (&pts) |*p| p.* = .{ rng.next() * 20.0, rng.next() * 20.0, rng.next() * 20.0 };
 
-    var tri = try triangulate(allocator, &pts, &ws);
+    var tri = try triangulate(allocator, &pts, &ws, .{});
     defer tri.deinit(allocator);
     try testing.expectEqual(@as(usize, 0), tri.redundant.len);
     try expectGloballyRegular(&pts, &ws, tri, 1e-8);
@@ -355,7 +373,7 @@ test "triangulate: random weighted points are regular" {
         const r = 1.0 + rng.next() * 2.0;
         w.* = r * r;
     }
-    var tri = try triangulate(allocator, &pts, &ws);
+    var tri = try triangulate(allocator, &pts, &ws, .{});
     defer tri.deinit(allocator);
     try expectGloballyRegular(&pts, &ws, tri, 1e-8);
     const report = try verify(allocator, &pts, &ws, tri.tets, 1e-8);
@@ -381,7 +399,7 @@ test "triangulate: a small ball buried in a big one is redundant" {
     };
     // Point 5 is a large ball; point 6 is a tiny ball deep inside it.
     const ws = [_]f64{ 1, 1, 1, 1, 1, 9.0, 0.01 };
-    var tri = try triangulate(allocator, &pts, &ws);
+    var tri = try triangulate(allocator, &pts, &ws, .{});
     defer tri.deinit(allocator);
     try testing.expectEqualSlices(u32, &.{6}, tri.redundant);
     try expectGloballyRegular(&pts, &ws, tri, 1e-9);
@@ -405,7 +423,7 @@ test "triangulate: tetrahedra fill the convex hull" {
         pts[i] = .{ rng.next() * 1.8 - 0.9, rng.next() * 1.8 - 0.9, rng.next() * 1.8 - 0.9 };
         ws[i] = 0.0;
     }
-    var tri = try triangulate(allocator, &pts, &ws);
+    var tri = try triangulate(allocator, &pts, &ws, .{});
     defer tri.deinit(allocator);
     try testing.expectApproxEqAbs(@as(f64, 48.0), hullVolume6(&pts, tri), 1e-9);
     const report = try verify(allocator, &pts, &ws, tri.tets, 1e-9);
@@ -415,10 +433,44 @@ test "triangulate: tetrahedra fill the convex hull" {
 test "triangulate: rejects too few and coplanar points" {
     const allocator = testing.allocator;
     const few = [_]Vec3{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
-    try testing.expectError(error.InsufficientPoints, triangulate(allocator, &few, &.{ 0, 0, 0, 0 }));
+    try testing.expectError(error.InsufficientPoints, triangulate(allocator, &few, &.{ 0, 0, 0, 0 }, .{}));
 
     var flat: [9]Vec3 = undefined;
     for (0..9) |i| flat[i] = .{ @floatFromInt(i % 3), @floatFromInt(i / 3), 0.0 };
     const ws: [9]f64 = @splat(0.0);
-    try testing.expectError(error.DegenerateInput, triangulate(allocator, &flat, &ws));
+    try testing.expectError(error.DegenerateInput, triangulate(allocator, &flat, &ws, .{}));
+}
+
+test "triangulate: degenerate cubic grid keeps every point" {
+    const allocator = testing.allocator;
+    const m = 5;
+    var pts: [m * m * m]Vec3 = undefined;
+    const ws: [m * m * m]f64 = @splat(2.25);
+    for (0..m * m * m) |i| {
+        pts[i] = .{ @floatFromInt(i % m), @floatFromInt((i / m) % m), @floatFromInt(i / (m * m)) };
+    }
+    var tri = try triangulate(allocator, &pts, &ws, .{});
+    defer tri.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), tri.redundant.len);
+    try testing.expectApproxEqAbs(@as(f64, 6.0 * 64.0), hullVolume6(&pts, tri), 1e-9);
+    const report = try verify(allocator, &pts, &ws, tri.tets, 1e-5);
+    try testing.expect(report.ok());
+}
+
+test "triangulate: cospherical points all survive" {
+    const allocator = testing.allocator;
+    var rng = Rng{ .state = 11 };
+    var pts: [60]Vec3 = undefined;
+    const ws: [60]f64 = @splat(1.0);
+    for (&pts) |*p| {
+        var v: Vec3 = .{ rng.next() - 0.5, rng.next() - 0.5, rng.next() - 0.5 };
+        const len = @sqrt(dot(v, v));
+        for (&v) |*x| x.* *= 7.0 / len;
+        p.* = v;
+    }
+    var tri = try triangulate(allocator, &pts, &ws, .{});
+    defer tri.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), tri.redundant.len);
+    const report = try verify(allocator, &pts, &ws, tri.tets, 1e-5);
+    try testing.expect(report.ok());
 }
