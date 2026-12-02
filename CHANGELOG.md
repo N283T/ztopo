@@ -25,3 +25,7 @@
   expansion fallback) for every sign decision of the 4D hull and the
   lower-facet test, so wide lattices of equal balls no longer lose points or
   fail the regularity check.
+- Representative cycles of H1/H2 pairs in the library (`cycles.zig`,
+  `persistence.computeWithOptions` with `keep_cycles`): ordered vertex loops
+  with lengths, an optional homology-preserving shortening, and per-atom
+  participation counts.

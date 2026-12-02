@@ -72,6 +72,28 @@ carrying their own triangulation.
   unattached simplex at the power of its smallest orthogonal sphere, an
   attached one with its earliest coface.
 - **Output format.** TSV persistence pairs first; JSON when consumers need it.
+- **Representative cycles are kept, not recomputed.** The representative of
+  a finite H1/H2 pair is the reduced column of its death simplex. The
+  reduction already holds every reduced column until it returns, so
+  `computeWithOptions(.., .{ .keep_cycles = true })` hands that store over
+  with a birth-simplex index (16 bytes per finite H1/H2 pair) instead of
+  freeing it: no recomputation, and the only new allocation is that index.
+  Measured on random balls (ReleaseFast): the kept store is 21 MB at 50k
+  atoms and 129 MB at 300k (2M tetrahedra, about half of it the index),
+  reduction time is unchanged, and process peak memory (about 190 MB and
+  1 GB, set by the triangulation) is unchanged. `cycle_min_persistence` copies out only the
+  longer-lived columns. Recomputing a column on demand would mean
+  re-reducing its whole dimension up to the death simplex, since a reduced
+  column depends on every earlier one. Twist/clearing does not change the
+  kept columns (cleared columns would reduce to zero, and columns of
+  different dimensions never interact); a test checks this against the plain
+  reduction. Essential H1/H2 classes do not occur for an alpha complex in
+  R^3 and are rejected.
+- **Cycle shortening is local and labelled.** `cycles.shorten` greedily adds
+  boundaries of triangles present at the birth value (and before the death
+  simplex) when that shortens the loop. The result stays in the same class
+  over the same interval but need not contain the birth edge and is a local
+  minimum, often still several loops.
 
 ## Open decisions
 
@@ -99,8 +121,8 @@ carrying their own triangulation.
   that do not reach the hull boundary (`voids.zig`); their count equals b2
   and each maps to its H2 pair through its last tetrahedron. Reported volume
   is that of the tetrahedra, not the empty space. H1 classes (tunnels,
-  loops) only report their birth and death simplices; representative cycles
-  are not started.
+  loops) and H2 classes have representative cycles in the library
+  (`cycles.zig`), not yet in the CLI.
 
 ## Validation
 

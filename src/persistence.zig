@@ -7,6 +7,13 @@
 //!
 //! Columns are sparse, stored as ascending lists of row indices, and added
 //! with a symmetric-difference merge.
+//!
+//! The reduced column of a death simplex is a cycle whose youngest simplex is
+//! the birth simplex: a representative of the class. Every reduced column is
+//! already held in memory during the reduction, so `computeWithOptions` can
+//! keep the dimension 1 and 2 ones (`Options.keep_cycles`) by handing that
+//! store over plus a small index, instead of recomputing anything; see
+//! `CycleStore` and `cycles.zig`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -43,11 +50,64 @@ pub const Pair = struct {
 
 pub const Result = struct {
     pairs: []Pair,
+    /// Reduced columns of dimension 1 and 2 pairs; empty unless requested
+    /// with `Options.keep_cycles`.
+    cycles: CycleStore = .{},
 
     pub fn deinit(self: *Result, allocator: Allocator) void {
         allocator.free(self.pairs);
+        self.cycles.deinit(allocator);
         self.* = undefined;
     }
+};
+
+/// Reduced boundary columns of finite pairs whose birth simplex is an edge
+/// (H1, a 1-cycle of edges) or a triangle (H2, a 2-cycle of triangles),
+/// looked up by birth simplex. Each column lists filtration indices in
+/// ascending order and ends with the birth simplex.
+pub const CycleStore = struct {
+    /// Birth simplices, ascending.
+    births: []u32 = &.{},
+    /// Start of each column in `entries` (parallel to `births`).
+    offsets: []usize = &.{},
+    /// Length of each column (parallel to `births`).
+    lens: []u32 = &.{},
+    entries: []u32 = &.{},
+
+    pub fn deinit(self: *CycleStore, allocator: Allocator) void {
+        allocator.free(self.births);
+        allocator.free(self.offsets);
+        allocator.free(self.lens);
+        allocator.free(self.entries);
+        self.* = .{};
+    }
+
+    /// The reduced column of the pair born at `birth_simplex`, or null if it
+    /// was not kept.
+    pub fn get(self: CycleStore, birth_simplex: u32) ?[]const u32 {
+        const i = std.sort.binarySearch(u32, self.births, birth_simplex, struct {
+            fn order(key: u32, item: u32) std.math.Order {
+                return std.math.order(key, item);
+            }
+        }.order) orelse return null;
+        return self.entries[self.offsets[i]..][0..self.lens[i]];
+    }
+
+    /// Bytes held by the store.
+    pub fn bytes(self: CycleStore) usize {
+        return self.births.len * (@sizeOf(u32) + @sizeOf(usize) + @sizeOf(u32)) +
+            self.entries.len * @sizeOf(u32);
+    }
+};
+
+pub const Options = struct {
+    /// Keep the reduced columns of finite dimension 1 and 2 pairs in
+    /// `Result.cycles`.
+    keep_cycles: bool = false,
+    /// Only keep columns of pairs with `death - birth >= cycle_min_persistence`.
+    /// With a positive value the kept columns are copied out and the rest
+    /// freed; with the default every column is kept in place.
+    cycle_min_persistence: f64 = 0.0,
 };
 
 pub const Error = error{
@@ -72,7 +132,12 @@ pub const Error = error{
 /// (essential H3 classes, impossible for complexes embedded in R^3) are
 /// reported with `dim == 3`.
 pub fn compute(allocator: Allocator, simplices: []const Simplex) Error!Result {
-    return reduce(allocator, simplices, .twist);
+    return reduce(allocator, simplices, .twist, .{});
+}
+
+/// `compute` with options, e.g. to keep representative cycles.
+pub fn computeWithOptions(allocator: Allocator, simplices: []const Simplex, options: Options) Error!Result {
+    return reduce(allocator, simplices, .twist, options);
 }
 
 /// Sort simplices in place into a valid filtration order: by value, then
@@ -227,7 +292,7 @@ const Reducer = struct {
     }
 };
 
-fn reduce(allocator: Allocator, simplices: []const Simplex, strategy: Strategy) Error!Result {
+fn reduce(allocator: Allocator, simplices: []const Simplex, strategy: Strategy, options: Options) Error!Result {
     const n = simplices.len;
     if (n >= none) return error.TooManySimplices;
 
@@ -301,7 +366,61 @@ fn reduce(allocator: Allocator, simplices: []const Simplex, strategy: Strategy) 
     std.debug.assert(m == n_pairs);
 
     std.sort.pdq(Pair, pairs, {}, pairLessThan);
-    return .{ .pairs = pairs };
+    const cycles: CycleStore = if (options.keep_cycles) try keepCycles(&r, options) else .{};
+    return .{ .pairs = pairs, .cycles = cycles };
+}
+
+/// Move the reduced columns of finite dimension 1 and 2 pairs out of the
+/// reducer into a `CycleStore`.
+fn keepCycles(r: *Reducer, options: Options) Error!CycleStore {
+    const a = r.allocator;
+    const simplices = r.simplices;
+    const filter = options.cycle_min_persistence > 0.0;
+
+    const kept = struct {
+        fn f(rr: *const Reducer, opts: Options, row: usize) bool {
+            const d = rr.simplices[row].dim;
+            if (d != 1 and d != 2) return false;
+            const dj = rr.death_of[row];
+            if (dj == none) return false;
+            return rr.simplices[dj].value - rr.simplices[row].value >= opts.cycle_min_persistence;
+        }
+    }.f;
+
+    var count: usize = 0;
+    var total: usize = 0;
+    for (0..simplices.len) |row| {
+        if (!kept(r, options, row)) continue;
+        count += 1;
+        total += r.col_len[row];
+    }
+
+    var store: CycleStore = .{};
+    errdefer store.deinit(a);
+    store.births = try a.alloc(u32, count);
+    store.offsets = try a.alloc(usize, count);
+    store.lens = try a.alloc(u32, count);
+    if (filter) store.entries = try a.alloc(u32, total);
+
+    var k: usize = 0;
+    var off: usize = 0;
+    for (0..simplices.len) |row| {
+        if (!kept(r, options, row)) continue;
+        store.births[k] = @intCast(row);
+        store.lens[k] = r.col_len[row];
+        if (filter) {
+            @memcpy(store.entries[off..][0..r.col_len[row]], r.store.items[r.col_off[row]..][0..r.col_len[row]]);
+            store.offsets[k] = off;
+            off += r.col_len[row];
+        } else {
+            store.offsets[k] = r.col_off[row];
+        }
+        k += 1;
+    }
+    // Without a filter the reducer's column store is handed over as is; it
+    // also holds the (short) dimension 0 columns, which are not indexed.
+    if (!filter) store.entries = try r.store.toOwnedSlice(a);
+    return store;
 }
 
 // ---------------------------------------------------------------------------
@@ -691,7 +810,7 @@ test "random complexes: Euler characteristic, components, twist vs naive" {
 
         var res = try compute(a, s);
         defer res.deinit(a);
-        var ref = try reduce(a, s, .naive);
+        var ref = try reduce(a, s, .naive, .{});
         defer ref.deinit(a);
 
         try expectSorted(res.pairs);
@@ -740,6 +859,38 @@ test "random complexes: Euler characteristic, components, twist vs naive" {
     try testing.expect(saw_h1 and saw_h2 and saw_finite_h2);
 }
 
+test "kept cycles: twist columns equal the plain reduction's" {
+    // Clearing only skips columns that reduce to zero, and columns of
+    // different dimensions never interact, so the kept reduced columns are
+    // exactly those of the plain left-to-right reduction.
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x6379636c6573);
+    const rng = prng.random();
+    var n_cycles: usize = 0;
+    for (0..100) |_| {
+        const nv = 4 + rng.uintLessThan(u32, 10);
+        const s = try randomComplex(a, rng, nv, 0.3 + 0.6 * rng.float(f64), 0.3 + 0.7 * rng.float(f64));
+        defer a.free(s);
+        sortFiltration(s);
+        var res = try computeWithOptions(a, s, .{ .keep_cycles = true });
+        defer res.deinit(a);
+        var ref = try reduce(a, s, .naive, .{ .keep_cycles = true });
+        defer ref.deinit(a);
+        try testing.expectEqualSlices(u32, ref.cycles.births, res.cycles.births);
+        for (res.pairs) |p| {
+            const col = res.cycles.get(p.birth_simplex);
+            if ((p.dim != 1 and p.dim != 2) or p.isEssential()) {
+                try testing.expect(col == null);
+                continue;
+            }
+            n_cycles += 1;
+            try testing.expectEqualSlices(u32, ref.cycles.get(p.birth_simplex).?, col.?);
+            try testing.expectEqual(p.birth_simplex, col.?[col.?.len - 1]);
+        }
+    }
+    try testing.expect(n_cycles > 100);
+}
+
 /// Freudenthal triangulation of a g^3 vertex grid (a solid cube).
 fn gridComplex(a: Allocator, g: u32) ![]Simplex {
     var set: std.AutoHashMapUnmanaged([4]u32, void) = .empty;
@@ -784,7 +935,7 @@ test "solid grid with random lower-star filtration is contractible" {
 
     var res = try compute(a, s);
     defer res.deinit(a);
-    var ref = try reduce(a, s, .naive);
+    var ref = try reduce(a, s, .naive, .{});
     defer ref.deinit(a);
     try expectPairsEqual(ref.pairs, res.pairs);
     try expectSorted(res.pairs);
