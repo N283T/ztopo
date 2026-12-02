@@ -32,21 +32,42 @@ carrying their own triangulation.
 
 - **Triangulation lives here.** `quickhull4d.zig` was ported from `zpocket`;
   `zpocket` can later depend on `ztopo` for it.
-- **Tie-breaking by weight perturbation.** The hull is floating point with
-  qhull-style tolerances, which drops points that sit exactly on a shared
-  orthosphere (a Fibonacci shell of equal balls collapsed to four
-  tetrahedra). Each weight is therefore perturbed by a deterministic
-  per-index amount of at most 1e-7 A^2 before lifting. Perturbing only the
-  lifted coordinate keeps the result a regular triangulation of nearby
-  weights, and filtration values are still computed from the original
-  weights. `regular.verify` checks local regularity afterwards and the CLI
-  warns when it fails.
-- **Lifted coordinate is rescaled.** The hull tolerance grows with the
-  largest coordinate, which unscaled is the squared extent. On 3j9k (126k
-  atoms, about 300 A across) that tolerance exceeded the perturbation and 15
-  atoms were dropped, with non-manifold faces. Dividing the lifted
-  coordinate by the extent keeps the tolerance below the perturbation up to
-  roughly 2000 A.
+- **Exact predicates in the hull.** Every combinatorial decision of the
+  triangulation is the exact sign of a determinant of fixed f64 values
+  (`predicates.zig`): "point strictly above facet" is a 5-point orient4d of
+  lifted points (the power test), the first simplex's orientation is one
+  too, and "lower facet" is the exact orient3d of the tetrahedron's input
+  points, which also rejects the flat projections of vertical facets. Each
+  sign goes through a filter first: a facet caches its normal and a
+  per-coordinate error bound derived from the permanent of the same
+  cofactor expansion, so a test costs two 4-term dot products; only when
+  the bound cannot decide is the 5x5 determinant evaluated exactly with
+  Shewchuk-style expansions from the raw coordinates. Distances stay
+  floating point and only pick the next (furthest) point. Facets are
+  oriented by their vertex order, so a cone facet's orientation follows
+  from its visible facet without another test.
+- **What the predicates are exact for.** The lift is computed once:
+  `(p, (|p - c|^2 - w + perturbation) / extent)`, with `c` the centroid.
+  The xyz coordinates are the input points themselves, so tetrahedron
+  orientations are exact for the input; the lifted coordinate is a rounded
+  but fixed value, and shifting it by an affine function of `p` and
+  scaling it does not change the lower hull, only the filter's success
+  rate. All tests read this one array, so they cannot contradict each
+  other.
+- **Ties.** A point exactly on a facet's hyperplane is not above it. Such a
+  point is never added while it lies on the current hull boundary, so a
+  lifted point exactly on the lower hull without being a vertex of it is
+  reported redundant, and coplanar facets may be adjacent (an arbitrary but
+  valid triangulation of a non-simplicial face). Every input point that is
+  a vertex of the lower hull is kept.
+- **Weight perturbation stays as the tie-breaker.** Each weight is perturbed
+  by a deterministic per-index amount of at most 1e-7 A^2 before lifting, so
+  that co-orthospherical points (a cubic grid of equal balls) do not make
+  the triangulation depend on insertion order; filtration values are still
+  computed from the original weights. With the exact hull the perturbation
+  is no longer needed for robustness (unperturbed grids triangulate
+  correctly) but keeps the result unique. `regular.verify` still checks
+  local regularity and the CLI warns when it fails.
 - **Filtration convention.** GUDHI's: a vertex is born at `-w`, an
   unattached simplex at the power of its smallest orthogonal sphere, an
   attached one with its earliest coface.
@@ -54,18 +75,17 @@ carrying their own triangulation.
 
 ## Open decisions
 
-- **Exact lattices still break the hull.** Cubic grids of equal balls are
-  fine up to about 30 A across (12^3 and 20^3 at 1.5 A spacing pass), but
-  wider ones fail: 20^3 at 5 A spacing loses a point and fails `verify`,
-  and 8^3 at 50 A spacing loses a point without any warning. The weight
-  perturbation cannot break coplanar ties on the hull boundary, and adding
-  a coordinate perturbation of 1e-9 A made the grids worse. Protein
-  structures have not shown this (5,870 scanned without a warning), but
-  crystal-like input needs the exact predicates below.
-- **Exact predicates.** The perturbation is a stopgap. An exact power test
-  (orientation of lifted points) with symbolic perturbation would remove the
-  tolerance and the warning path. `zpocket`'s semi-adaptive `orient3d` /
-  `insphere` are not ported yet because the hull does not use them.
+- **Symbolic perturbation.** Ties are broken by the numeric weight
+  perturbation plus the "on the plane is not above" rule, not by a
+  symbolic scheme (simulation of simplicity). A symbolic perturbation would
+  make the result independent of the 1e-7 A^2 amplitude; nothing has needed
+  it yet. Wide exact lattices (8^3 and 12^3 at 50 A, 20^3 at 5 A, 40^3 at
+  1.5 A) now keep every point and pass `verify`, and AFDB output is
+  unchanged.
+- **Initial simplex is heuristic.** The first four points are chosen by
+  floating-point residuals; only the fifth is checked exactly (with a scan
+  for any point off their hyperplane). An input that is full-dimensional
+  only by a margin near rounding could be rejected as `DegenerateInput`.
 - **Lower-dimensional input.** Coplanar or collinear atoms (and fewer than
   five atoms) are rejected with `DegenerateInput`.
 - **Attachment tests are floating point.** A simplex whose opposite vertex

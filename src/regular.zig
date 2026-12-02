@@ -5,13 +5,20 @@
 //! to the regular triangulation. Points whose lift is not a vertex of the
 //! lower hull are redundant: their power cell is empty.
 //!
-//! The hull is computed in floating point with tolerances, so degenerate
-//! inputs (cospherical, coplanar) are triangulated in an arbitrary but
-//! consistent way when it works; `verify` checks the result.
+//! The lifted coordinates are computed once in floating point (with a small
+//! deterministic weight perturbation) and every combinatorial decision is an
+//! exact predicate on those f64 values: the hull's "above facet" test, the
+//! orientation of its first simplex, and the lower-facet test, which is the
+//! exact orientation of the tetrahedron's input points. The result is the
+//! regular triangulation of the input points for weights within the
+//! perturbation (plus one rounding of the lift) of the given ones.
+//! Remaining ties (an exact zero after perturbation) are resolved by the hull
+//! treating a point on a facet's hyperplane as not above it; see `triangulate`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const quickhull = @import("quickhull4d.zig");
+const predicates = @import("predicates.zig");
 
 pub const Vec3 = [3]f64;
 
@@ -124,10 +131,11 @@ pub fn orthoSphere(pts: []const Vec3, ws: []const f64) ?OrthoSphere {
 
 pub const Options = struct {
     /// Amplitude (Angstrom^2) of a deterministic per-point perturbation of the
-    /// weights, used to break cospherical ties. Without it, the tolerance-based
-    /// hull drops points that sit exactly on a shared orthosphere. The result
-    /// is the regular triangulation of weights within this distance of the
-    /// input. Set to 0 to disable.
+    /// weights, used to break cospherical ties so that the triangulation is
+    /// unique. Without it, a point exactly on the orthosphere of others is
+    /// dropped (reported redundant) or kept depending on insertion order. The
+    /// result is the regular triangulation of weights within this distance of
+    /// the input. Set to 0 to disable.
     perturbation: f64 = 1e-7,
 };
 
@@ -141,12 +149,23 @@ fn jitter(i: usize) f64 {
 }
 
 /// Regular triangulation of `points` with `weights` (same length).
+///
+/// The hull input is fixed once: point i lifts to `(p_i, h_i)` with
+/// `h_i = (|p_i - c|^2 - w_i + perturbation * jitter(i)) / s`, evaluated in
+/// f64, where `c` is the centroid and `s` the extent if above 1 (shifting the lift by an
+/// affine function of p and scaling it leaves the hull's combinatorics
+/// unchanged; it only makes the floating-point filter succeed more often).
+/// The xyz coordinates are the input points themselves, so tetrahedron
+/// orientations are exact for the input. All predicates are exact on these
+/// values. A lifted point exactly on the lower hull without being one of its
+/// vertices is reported redundant; with the default perturbation this needs
+/// an exact coincidence of perturbed weights.
 pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const f64, options: Options) Error!Triangulation {
     const n = points.len;
     if (n != weights.len or n < 5) return error.InsufficientPoints;
 
-    // Translate to the centroid: the lift changes by an affine function, so
-    // the hull is combinatorially unchanged while magnitudes shrink.
+    // Lift relative to the centroid: the lift changes by an affine function,
+    // so the hull is combinatorially unchanged while magnitudes shrink.
     var c: Vec3 = .{ 0, 0, 0 };
     for (points, weights) |p, w| {
         if (!std.math.isFinite(p[0] + p[1] + p[2] + w)) return error.NonFiniteInput;
@@ -159,13 +178,12 @@ pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const 
     var extent: f64 = 0.0;
     for (points, weights, lifted, 0..) |p, w, *l, i| {
         const q = sub(p, c);
-        l.* = .{ q[0], q[1], q[2], dot(q, q) - w + options.perturbation * jitter(i) };
+        l.* = .{ p[0], p[1], p[2], dot(q, q) - w + options.perturbation * jitter(i) };
         for (q) |x| extent = @max(extent, @abs(x));
     }
     // Scale the lifted coordinate to the range of the others (qhull's Qbb).
-    // The hull is affinely invariant, but its distance tolerance grows with
-    // the largest coordinate: unscaled, a structure 300 A across has a
-    // tolerance above the perturbation and loses points again.
+    // The predicates are exact either way; this keeps the floating-point
+    // distances used to pick the next hull point well balanced.
     if (extent > 1.0) {
         for (lifted) |*l| l[3] /= extent;
     }
@@ -183,14 +201,13 @@ pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const 
     defer allocator.free(used);
     @memset(used, false);
 
-    const flat_tol = 1e-12 * (extent * extent * extent + 1.0);
     for (hull.facets) |f| {
-        // Lower hull: outward normal points down in the lifted coordinate.
-        if (!(f.normal[3] < 0.0)) continue;
         var v = f.vertices;
-        // Vertical facets of a degenerate hull project to flat tetrahedra.
-        const vol = volume6(points[v[0]], points[v[1]], points[v[2]], points[v[3]]);
-        if (@abs(vol) <= flat_tol) continue;
+        // The outward normal's lifted component is the orientation of the
+        // projected tetrahedron (the facet's vertex order makes outside
+        // positive). Lower facets have it negative; zero is a vertical facet,
+        // whose projection is flat.
+        if (predicates.orient3d(points[v[0]], points[v[1]], points[v[2]], points[v[3]]) >= 0) continue;
         std.mem.sort(u32, &v, {}, std.sort.asc(u32));
         try tets.append(allocator, v);
         for (v) |vi| used[vi] = true;
@@ -480,4 +497,57 @@ test "triangulate: cospherical points all survive" {
     try testing.expectEqual(@as(usize, 0), tri.redundant.len);
     const report = try verify(allocator, &pts, &ws, tri.tets, 1e-5);
     try testing.expect(report.ok());
+}
+
+/// Triangulate an m x m x m grid of equal balls and check that no point is
+/// lost and the result is locally regular.
+fn expectGridOk(m: usize, spacing: f64, weight: f64) !void {
+    try expectGridOkWith(m, spacing, weight, .{});
+}
+
+fn expectGridOkWith(m: usize, spacing: f64, weight: f64, options: Options) !void {
+    const allocator = testing.allocator;
+    const n = m * m * m;
+    const pts = try allocator.alloc(Vec3, n);
+    defer allocator.free(pts);
+    const ws = try allocator.alloc(f64, n);
+    defer allocator.free(ws);
+    for (pts, ws, 0..) |*p, *w, i| {
+        p.* = .{
+            @as(f64, @floatFromInt(i % m)) * spacing,
+            @as(f64, @floatFromInt((i / m) % m)) * spacing,
+            @as(f64, @floatFromInt(i / (m * m))) * spacing,
+        };
+        w.* = weight;
+    }
+    var tri = try triangulate(allocator, pts, ws, options);
+    defer tri.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), tri.redundant.len);
+    const side = @as(f64, @floatFromInt(m - 1)) * spacing;
+    try testing.expectApproxEqRel(6.0 * side * side * side, hullVolume6(pts, tri), 1e-9);
+    const report = try verify(allocator, pts, ws, tri.tets, 1e-5);
+    try testing.expect(report.ok());
+}
+
+test "triangulate: wide 8^3 grid keeps every point" {
+    try expectGridOk(8, 50.0, 1.0);
+    try expectGridOk(8, 50.0, 1.6 * 1.6);
+}
+
+test "triangulate: wide 12^3 grid is regular" {
+    try expectGridOk(12, 50.0, 1.0);
+    try expectGridOk(12, 50.0, 1.6 * 1.6);
+}
+
+test "triangulate: 20^3 grid at 5 A is regular" {
+    try expectGridOk(20, 5.0, 1.0);
+    try expectGridOk(20, 5.0, 1.6 * 1.6);
+}
+
+test "triangulate: unperturbed grid is a valid triangulation" {
+    // Every lifted grid point is a hull vertex, so exact predicates keep them
+    // all even without the perturbation; the cospherical cubes are split
+    // arbitrarily but consistently.
+    try expectGridOkWith(8, 50.0, 1.0, .{ .perturbation = 0.0 });
+    try expectGridOkWith(10, 1.5, 2.25, .{ .perturbation = 0.0 });
 }

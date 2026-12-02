@@ -7,10 +7,18 @@
 //! via the paraboloid lift: (x,y,z) with weight w goes to (x,y,z,x²+y²+z²-w),
 //! and the lower convex hull projects to the triangulation.
 //!
-//! Ported from zpocket. Facet normals are unit length here.
+//! Ported from zpocket. Every sign decision (is a point strictly above a
+//! facet's hyperplane) is the exact sign of a 5-point orientation of the
+//! input coordinates (`predicates.zig`); the floating-point distances are
+//! only used to pick the furthest point. A point exactly on a hyperplane
+//! counts as not above it, so points on the boundary of the current hull are
+//! never added: the result is a triangulation of the boundary of the convex
+//! hull whose vertices are hull vertices of the input, and coplanar facets
+//! may be adjacent.
 
 const std = @import("std");
 const math = std.math;
+const predicates = @import("predicates.zig");
 const Allocator = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 
@@ -21,11 +29,17 @@ pub const Vec4 = [4]f64;
 const NO_INDEX: u32 = std.math.maxInt(u32);
 
 pub const Facet = struct {
+    /// Ordered so that orient4d(vertices..., x) > 0 exactly when x is
+    /// strictly outside.
     vertices: [4]u32,
+    /// Outward unit normal (approximate) and offset: dot(normal, x) + offset
+    /// approximates the signed distance.
     normal: Vec4,
     offset: f64,
     neighbors: [4]u32,
     deleted: bool,
+    /// Filter error bound per coordinate (see `predicates.Plane4`).
+    err: Vec4 = .{ 0, 0, 0, 0 },
 };
 
 const HorizonRidge = struct {
@@ -54,71 +68,40 @@ fn sub4(a: Vec4, b: Vec4) Vec4 {
     return .{ a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3] };
 }
 
-fn scale4(v: Vec4, s: f64) Vec4 {
-    return .{ v[0] * s, v[1] * s, v[2] * s, v[3] * s };
-}
-
-fn norm4(v: Vec4) f64 {
-    return math.sqrt(dot4(v, v));
-}
-
 fn distToFacet(f: Facet, point: Vec4) f64 {
     return dot4(f.normal, point) + f.offset;
 }
 
-// ===== Hyperplane computation =====
+// ===== Hyperplanes =====
 
-/// Compute the outward-pointing normal and offset for a 4D simplex facet.
-/// The normal is oriented so that `interior` is on the negative side.
-///
-/// Given 4 vertices in 4D, the normal is the 4D "cross product":
-/// the vector orthogonal to the 3 edge vectors, computed via cofactor
-/// expansion of a 3×4 matrix.
-fn computeHyperplane(
-    points: []const Vec4,
-    v: [4]u32,
-    interior: Vec4,
-) struct { normal: Vec4, offset: f64 } {
-    const v0 = points[v[0]];
-    const e1 = sub4(points[v[1]], v0);
-    const e2 = sub4(points[v[2]], v0);
-    const e3 = sub4(points[v[3]], v0);
+/// Facet through `v`, oriented by the vertex order: points x with
+/// orient4d(v..., x) > 0 are outside.
+fn makeFacet(points: []const Vec4, v: [4]u32) Facet {
+    const plane = predicates.Plane4.init(points[v[0]], points[v[1]], points[v[2]], points[v[3]]);
+    return .{
+        .vertices = v,
+        .normal = plane.normal,
+        .offset = -dot4(plane.normal, points[v[0]]),
+        .neighbors = .{ NO_INDEX, NO_INDEX, NO_INDEX, NO_INDEX },
+        .deleted = false,
+        .err = plane.err,
+    };
+}
 
-    // 4D cross product via cofactor expansion of:
-    //   | e1x e1y e1z e1w |
-    //   | e2x e2y e2z e2w |
-    //   | e3x e3y e3z e3w |
-    // Normal[i] = (-1)^i * det(3x3 minor excluding column i)
+/// Approximate signed distance of point `pi` above facet `f` if it is
+/// exactly strictly above it, null otherwise.
+inline fn above(f: Facet, points: []const Vec4, pi: u32) ?f64 {
+    const plane: predicates.Plane4 = .{ .normal = f.normal, .err = f.err };
+    const v0 = points[f.vertices[0]];
+    const r = plane.eval(v0, points[pi]);
+    if (r.certain) return if (r.dist > 0.0) r.dist else null;
+    const s = predicates.orient4dExact(v0, points[f.vertices[1]], points[f.vertices[2]], points[f.vertices[3]], points[pi]);
+    return if (s > 0) r.dist else null;
+}
 
-    const m0 = e1[1] * (e2[2] * e3[3] - e2[3] * e3[2]) -
-        e1[2] * (e2[1] * e3[3] - e2[3] * e3[1]) +
-        e1[3] * (e2[1] * e3[2] - e2[2] * e3[1]);
-
-    const m1 = e1[0] * (e2[2] * e3[3] - e2[3] * e3[2]) -
-        e1[2] * (e2[0] * e3[3] - e2[3] * e3[0]) +
-        e1[3] * (e2[0] * e3[2] - e2[2] * e3[0]);
-
-    const m2 = e1[0] * (e2[1] * e3[3] - e2[3] * e3[1]) -
-        e1[1] * (e2[0] * e3[3] - e2[3] * e3[0]) +
-        e1[3] * (e2[0] * e3[1] - e2[1] * e3[0]);
-
-    const m3 = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1]) -
-        e1[1] * (e2[0] * e3[2] - e2[2] * e3[0]) +
-        e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
-
-    var normal = Vec4{ m0, -m1, m2, -m3 };
-    // Unit normal, so that facet distances are comparable with `dist_round`.
-    const len = norm4(normal);
-    if (len > 0.0) normal = scale4(normal, 1.0 / len);
-    var offset = -dot4(normal, v0);
-
-    // Orient: interior must be on the negative side
-    if (dot4(normal, interior) + offset > 0.0) {
-        normal = scale4(normal, -1.0);
-        offset = -offset;
-    }
-
-    return .{ .normal = normal, .offset = offset };
+/// Approximate signed distance used for the furthest-point heuristic.
+inline fn facetDist(f: Facet, points: []const Vec4, pi: u32) f64 {
+    return dot4(f.normal, sub4(points[pi], points[f.vertices[0]]));
 }
 
 // ===== Initial simplex =====
@@ -184,7 +167,7 @@ fn findInitialSimplex(points: []const Vec4) ![5]u32 {
         }
     }
 
-    if (max_d2 < 1e-30) return error.DegenerateInput;
+    if (!(max_d2 > 0.0)) return error.DegenerateInput;
 
     // v3: furthest from 2-plane spanned by (v0,v1,v2)
     // Gram-Schmidt to get orthonormal basis of plane
@@ -222,31 +205,43 @@ fn findInitialSimplex(points: []const Vec4) ![5]u32 {
         }
     }
 
-    if (max_d2 < 1e-30) return error.DegenerateInput;
+    if (!(max_d2 > 0.0)) return error.DegenerateInput;
 
-    // v4: furthest from hyperplane of (v0,v1,v2,v3)
-    const centroid = Vec4{
-        (points[v0][0] + points[v1][0] + points[v2][0] + points[v3][0]) * 0.25,
-        (points[v0][1] + points[v1][1] + points[v2][1] + points[v3][1]) * 0.25,
-        (points[v0][2] + points[v1][2] + points[v2][2] + points[v3][2]) * 0.25,
-        (points[v0][3] + points[v1][3] + points[v2][3] + points[v3][3]) * 0.25,
-    };
-    const hp = computeHyperplane(points, .{ v0, v1, v2, v3 }, centroid);
+    // v4: furthest from the hyperplane of (v0,v1,v2,v3), then any point off
+    // it by the exact test if rounding picked one on it.
+    const plane = predicates.Plane4.init(points[v0], points[v1], points[v2], points[v3]);
 
-    var v4: u32 = 0;
+    var v4: u32 = NO_INDEX;
     var max_abs: f64 = -1.0;
 
     for (0..n) |i| {
         const idx: u32 = @intCast(i);
         if (idx == v0 or idx == v1 or idx == v2 or idx == v3) continue;
-        const d = @abs(dot4(hp.normal, points[i]) + hp.offset);
+        const d = @abs(plane.eval(points[v0], points[i]).dist);
         if (d > max_abs) {
             max_abs = d;
             v4 = idx;
         }
     }
 
-    if (max_abs < 1e-15) return error.DegenerateInput;
+    const side = struct {
+        fn f(p: []const Vec4, pl: predicates.Plane4, s: [4]u32, x: u32) i8 {
+            return pl.side(p[s[0]], p[s[1]], p[s[2]], p[s[3]], p[x]);
+        }
+    }.f;
+    const base = [4]u32{ v0, v1, v2, v3 };
+    if (side(points, plane, base, v4) == 0) {
+        v4 = NO_INDEX;
+        for (0..n) |i| {
+            const idx: u32 = @intCast(i);
+            if (idx == v0 or idx == v1 or idx == v2 or idx == v3) continue;
+            if (side(points, plane, base, idx) != 0) {
+                v4 = idx;
+                break;
+            }
+        }
+        if (v4 == NO_INDEX) return error.DegenerateInput;
+    }
 
     return .{ v0, v1, v2, v3, v4 };
 }
@@ -328,7 +323,7 @@ fn removeFurthest(
             point_facet[pi] = NO_INDEX;
             continue;
         }
-        const d = distToFacet(facets[fi], points[pi]);
+        const d = facetDist(facets[fi], points, pi);
         if (a.best == NO_INDEX or d > a.best_dist or (d == a.best_dist and pi < a.best)) {
             a.best = pi;
             a.best_dist = d;
@@ -442,31 +437,24 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
     const n: u32 = @intCast(points.len);
     if (n < 5) return error.InsufficientPoints;
 
-    // Distance tolerance (matches qhull's DISTround model)
-    var max_coord: f64 = 0.0;
-    for (points) |p| {
-        for (0..4) |d| {
-            const a = @abs(p[d]);
-            if (a > max_coord) max_coord = a;
-        }
-    }
-    const eps = math.floatEps(f64);
-    const dist_round = eps * (8.08 * max_coord + max_coord);
-    const merge_tol = 4.0 * dist_round;
-
     // ---- Build initial 4-simplex ----
     const simplex = try findInitialSimplex(points);
-
-    var interior = Vec4{ 0, 0, 0, 0 };
-    for (simplex) |si| {
-        for (0..4) |d| interior[d] += points[si][d];
-    }
-    for (0..4) |d| interior[d] /= 5.0;
+    const orientation = predicates.orient4d(
+        points[simplex[0]],
+        points[simplex[1]],
+        points[simplex[2]],
+        points[simplex[3]],
+        points[simplex[4]],
+    );
+    if (orientation == 0) return error.DegenerateInput;
 
     var facets: ArrayList(Facet) = .empty;
     defer facets.deinit(allocator);
 
-    // 5 facets of the 4-simplex (face i = all vertices except simplex[i])
+    // 5 facets of the 4-simplex (face i = all vertices except simplex[i]).
+    // Moving simplex[skip] to the end takes 4 - skip transpositions, so the
+    // face in order sees it with sign orientation * (-1)^(4 - skip); it must
+    // be negative (inside), otherwise two vertices are swapped.
     for (0..5) |skip| {
         var verts: [4]u32 = undefined;
         var vi: usize = 0;
@@ -475,14 +463,9 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
             verts[vi] = simplex[j];
             vi += 1;
         }
-        const hp = computeHyperplane(points, verts, interior);
-        try facets.append(allocator, .{
-            .vertices = verts,
-            .normal = hp.normal,
-            .offset = hp.offset,
-            .neighbors = .{ NO_INDEX, NO_INDEX, NO_INDEX, NO_INDEX },
-            .deleted = false,
-        });
+        const opposite_sign = if ((4 - skip) % 2 == 0) orientation else -orientation;
+        if (opposite_sign > 0) std.mem.swap(u32, &verts[0], &verts[1]);
+        try facets.append(allocator, makeFacet(points, verts));
     }
 
     // Connect initial facet neighbors
@@ -531,9 +514,9 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
         if (is_simplex) continue;
 
         var best_f: u32 = NO_INDEX;
-        var best_d: f64 = dist_round;
+        var best_d: f64 = -math.inf(f64);
         for (facets.items, 0..) |f, fi| {
-            const d = distToFacet(f, points[pi]);
+            const d = above(f, points, @intCast(pi)) orelse continue;
             if (d > best_d) {
                 best_d = d;
                 best_f = @intCast(fi);
@@ -596,8 +579,7 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
             for (facets.items[fi].neighbors) |ni| {
                 if (ni == NO_INDEX or ni >= facets.items.len) continue;
                 if (aux.items[ni].visited or facets.items[ni].deleted) continue;
-                const d = distToFacet(facets.items[ni], points[apex]);
-                if (d > -merge_tol) {
+                if (above(facets.items[ni], points, apex) != null) {
                     aux.items[ni].visited = true;
                     try visit_stack.append(allocator, ni);
                 }
@@ -669,15 +651,14 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
                 rvi += 1;
             }
 
+            // The visible facet with its vertex at ridge_pos replaced by
+            // the apex keeps the outward orientation (its old vertex is then
+            // strictly inside). Moving the apex to the end takes
+            // 3 - ridge_pos transpositions; an odd count is undone by
+            // swapping the first two ridge vertices.
+            if ((3 - hr.ridge_pos) % 2 == 1) std.mem.swap(u32, &ridge_verts[0], &ridge_verts[1]);
             const new_verts = [4]u32{ ridge_verts[0], ridge_verts[1], ridge_verts[2], apex };
-            const hp = computeHyperplane(points, new_verts, interior);
-            const new_facet: Facet = .{
-                .vertices = new_verts,
-                .normal = hp.normal,
-                .offset = hp.offset,
-                .neighbors = .{ NO_INDEX, NO_INDEX, NO_INDEX, NO_INDEX },
-                .deleted = false,
-            };
+            const new_facet = makeFacet(points, new_verts);
             var new_fi: u32 = undefined;
             if (free_slots.pop()) |slot| {
                 new_fi = slot;
@@ -741,9 +722,9 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
         // Redistribute orphaned points to new facets
         for (orphan_pts.items) |pi| {
             var best_f: u32 = NO_INDEX;
-            var best_d: f64 = dist_round;
+            var best_d: f64 = -math.inf(f64);
             for (new_facets_buf.items) |fi| {
-                const d = distToFacet(facets.items[fi], points[pi]);
+                const d = above(facets.items[fi], points, pi) orelse continue;
                 if (d > best_d) {
                     best_d = d;
                     best_f = fi;
@@ -789,7 +770,7 @@ test "dot4: known values" {
     try std.testing.expectApproxEqAbs(@as(f64, 70.0), dot4(a, b), 1e-12);
 }
 
-test "hyperplane: normal orthogonal to edges" {
+test "makeFacet: normal orthogonal to edges" {
     const pts = [_]Vec4{
         .{ 0, 0, 0, 0 },
         .{ 1, 0, 0, 0 },
@@ -797,30 +778,35 @@ test "hyperplane: normal orthogonal to edges" {
         .{ 0, 0, 1, 0 },
         .{ 0, 0, 0, 1 },
     };
-    const interior = Vec4{ 0.2, 0.2, 0.2, 0.2 };
-    const hp = computeHyperplane(&pts, .{ 0, 1, 2, 3 }, interior);
+    const f = makeFacet(&pts, .{ 0, 1, 2, 3 });
 
     const e1 = sub4(pts[1], pts[0]);
     const e2 = sub4(pts[2], pts[0]);
     const e3 = sub4(pts[3], pts[0]);
 
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), dot4(hp.normal, e1), 1e-10);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), dot4(hp.normal, e2), 1e-10);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), dot4(hp.normal, e3), 1e-10);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), dot4(f.normal, e1), 1e-10);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), dot4(f.normal, e2), 1e-10);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), dot4(f.normal, e3), 1e-10);
 }
 
-test "hyperplane: interior point on negative side" {
+test "makeFacet: vertex order sets the outside" {
     const pts = [_]Vec4{
         .{ 0, 0, 0, 0 },
         .{ 1, 0, 0, 0 },
         .{ 0, 1, 0, 0 },
         .{ 0, 0, 1, 0 },
         .{ 0, 0, 0, 1 },
+        .{ 0.2, 0.2, 0.2, -0.2 },
     };
-    const interior = Vec4{ 0.2, 0.2, 0.2, 0.2 };
-    const hp = computeHyperplane(&pts, .{ 0, 1, 2, 3 }, interior);
-    const d = dot4(hp.normal, interior) + hp.offset;
-    try std.testing.expect(d <= 0.0);
+    // orient4d(e0, e1, e2, e3, e4) = +1: point 4 is outside.
+    const f = makeFacet(&pts, .{ 0, 1, 2, 3 });
+    try std.testing.expect(f.normal[3] > 0.0);
+    try std.testing.expect(above(f, &pts, 4) != null);
+    try std.testing.expect(above(f, &pts, 5) == null);
+    try std.testing.expect(above(f, &pts, 0) == null);
+    const g = makeFacet(&pts, .{ 1, 0, 2, 3 });
+    try std.testing.expect(above(g, &pts, 4) == null);
+    try std.testing.expect(above(g, &pts, 5) != null);
 }
 
 test "initial simplex: all distinct" {
@@ -912,4 +898,76 @@ test "buildHull: 4D cross-polytope" {
 
     // 4D cross-polytope has 16 tetrahedral facets
     try std.testing.expectEqual(@as(usize, 16), result.facets.len);
+}
+
+/// Every point is exactly on or below every facet, and neighbor links are
+/// mutual.
+fn expectValidHull(pts: []const Vec4, hull: HullResult) !void {
+    for (hull.facets) |f| {
+        for (0..pts.len) |pi| {
+            try std.testing.expect(above(f, pts, @intCast(pi)) == null);
+        }
+    }
+    // Neighbor indices refer to the internal facet array, so check the
+    // combinatorics instead: every ridge is shared by exactly two facets.
+    var ridges: std.AutoHashMapUnmanaged([3]u32, u32) = .empty;
+    defer ridges.deinit(std.testing.allocator);
+    for (hull.facets) |f| {
+        for (0..4) |skip| {
+            var key: [3]u32 = undefined;
+            var k: usize = 0;
+            for (0..4) |j| {
+                if (j == skip) continue;
+                key[k] = f.vertices[j];
+                k += 1;
+            }
+            std.mem.sort(u32, &key, {}, std.sort.asc(u32));
+            const gop = try ridges.getOrPut(std.testing.allocator, key);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+        }
+    }
+    var it = ridges.valueIterator();
+    while (it.next()) |c| try std.testing.expectEqual(@as(u32, 2), c.*);
+}
+
+test "buildHull: 4D grid is the tesseract boundary, exactly" {
+    const allocator = std.testing.allocator;
+    var pts: [81]Vec4 = undefined;
+    for (&pts, 0..) |*p, i| {
+        p.* = .{
+            @floatFromInt(i % 3),
+            @floatFromInt((i / 3) % 3),
+            @floatFromInt((i / 9) % 3),
+            @floatFromInt(i / 27),
+        };
+    }
+    var result = try buildHull(allocator, &pts);
+    defer result.deinit();
+    try expectValidHull(&pts, result);
+    // Only the 16 corners are vertices.
+    var is_vertex: [81]bool = @splat(false);
+    for (result.facets) |f| {
+        for (f.vertices) |v| is_vertex[v] = true;
+    }
+    for (pts, is_vertex) |p, v| {
+        var corner = true;
+        for (p) |x| corner = corner and x != 1.0;
+        try std.testing.expectEqual(corner, v);
+    }
+}
+
+test "buildHull: random points give a closed hull" {
+    const allocator = std.testing.allocator;
+    var pts: [500]Vec4 = undefined;
+    var seed: u64 = 12345;
+    for (&pts) |*p| {
+        for (0..4) |d| {
+            seed = seed *% 6364136223846793005 +% 1442695040888963407;
+            p[d] = @as(f64, @floatFromInt(seed >> 11)) / @as(f64, 1 << 53);
+        }
+    }
+    var result = try buildHull(allocator, &pts);
+    defer result.deinit();
+    try expectValidHull(&pts, result);
 }

@@ -21,3 +21,7 @@
   such as the unweighted C-alpha complex.
 - `--stats` and `--betti-curve`: per-dimension summary statistics and Betti
   curves of the diagram (`vectorize` module).
+- Exact orientation predicates (`predicates.zig`, filtered with an exact
+  expansion fallback) for every sign decision of the 4D hull and the
+  lower-facet test, so wide lattices of equal balls no longer lose points or
+  fail the regularity check.
