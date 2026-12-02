@@ -41,6 +41,12 @@ carrying their own triangulation.
   weights, and filtration values are still computed from the original
   weights. `regular.verify` checks local regularity afterwards and the CLI
   warns when it fails.
+- **Lifted coordinate is rescaled.** The hull tolerance grows with the
+  largest coordinate, which unscaled is the squared extent. On 3j9k (126k
+  atoms, about 300 A across) that tolerance exceeded the perturbation and 15
+  atoms were dropped, with non-manifold faces. Dividing the lifted
+  coordinate by the extent keeps the tolerance below the perturbation up to
+  roughly 2000 A.
 - **Filtration convention.** GUDHI's: a vertex is born at `-w`, an
   unattached simplex at the power of its smallest orthogonal sphere, an
   attached one with its earliest coface.
