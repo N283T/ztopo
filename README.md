@@ -32,6 +32,16 @@ empty tetrahedra of each void, their volume, the persistence pair of the void
 and the lining residues. With `--probe 1.4` these are the cavities a water
 probe cannot leave.
 
+`--cycles` writes a representative cycle for each H1 and H2 pair: an H1 class
+as closed loops of atoms with their length, an H2 class as the atoms and
+residues of its enclosing surface. The loops come from the matrix reduction
+and are shortened greedily within their homology class (`--raw-cycles` to
+keep them as reduced); they are representatives, not the shortest ones.
+
+```bash
+ztopo --cycles --dim 1 --min-persistence 6 structure.cif.gz
+```
+
 `--measure` adds the exact volume and surface area of the union of balls to
 the summary; with `--probe 1.4` the area is the solvent accessible surface
 area.
@@ -66,12 +76,13 @@ Done:
 - Persistent homology (H0/H1/H2) of the alpha filtration over Z/2
 - Enclosed cavities at a level, tied to their H2 pairs, with lining residues
 - Analytic volume and surface area of the union of balls
+- Representative cycles for H1 and H2 pairs
 - Atom selection by name, element and chain; summary statistics and Betti
   curves of the diagram
 
 Planned:
 
-- Tunnels/loops (H1) as features with representative cycles
+- Hodge and persistent Laplacian spectra
 
 ## Validation
 

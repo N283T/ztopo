@@ -33,12 +33,23 @@ pub const Error = regular.Error || persistence.Error;
 
 /// Analyze weighted points. `weights[i]` is the squared radius of ball `i`.
 pub fn analyzeWeighted(allocator: Allocator, points: []const Vec3, weights: []const f64) Error!Analysis {
+    return analyzeWeightedWith(allocator, points, weights, .{});
+}
+
+/// Like `analyzeWeighted`, with options for the homology computation (for
+/// example keeping representative cycles).
+pub fn analyzeWeightedWith(
+    allocator: Allocator,
+    points: []const Vec3,
+    weights: []const f64,
+    homology_options: persistence.Options,
+) Error!Analysis {
     var tri = try regular.triangulate(allocator, points, weights, .{});
     errdefer tri.deinit(allocator);
     const report = try regular.verify(allocator, points, weights, tri.tets, verify_tolerance);
     var filtration = try alpha.build(allocator, points, weights, tri.tets);
     errdefer filtration.deinit(allocator);
-    const homology = try persistence.compute(allocator, filtration.simplices);
+    const homology = try persistence.computeWithOptions(allocator, filtration.simplices, homology_options);
     return .{ .triangulation = tri, .filtration = filtration, .homology = homology, .report = report };
 }
 
@@ -47,11 +58,22 @@ pub const verify_tolerance: f64 = 1e-5;
 
 /// Analyze balls given by radii, each inflated by `probe`.
 pub fn analyze(allocator: Allocator, points: []const Vec3, radii: []const f64, probe: f64) Error!Analysis {
+    return analyzeWith(allocator, points, radii, probe, .{});
+}
+
+/// Like `analyze`, with options for the homology computation.
+pub fn analyzeWith(
+    allocator: Allocator,
+    points: []const Vec3,
+    radii: []const f64,
+    probe: f64,
+    homology_options: persistence.Options,
+) Error!Analysis {
     if (points.len != radii.len) return error.InsufficientPoints;
     const weights = try allocator.alloc(f64, radii.len);
     defer allocator.free(weights);
     for (radii, weights) |r, *w| w.* = (r + probe) * (r + probe);
-    return analyzeWeighted(allocator, points, weights);
+    return analyzeWeightedWith(allocator, points, weights, homology_options);
 }
 
 /// Radius-scale view of an alpha value for a reference ball radius:

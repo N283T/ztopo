@@ -19,6 +19,9 @@ const usage_text =
     \\  --dim <0|1|2>           Only report this homology dimension
     \\  --voids                 Report enclosed cavities at --level instead of pairs
     \\  --level <A2>            Alpha level for --voids and the summary [0]
+    \\  --cycles                Report a representative cycle for every H1 and H2
+    \\                          pair (use --dim and --min-persistence to narrow)
+    \\  --raw-cycles            With --cycles: do not shorten the H1 loops
     \\  --betti-curve <LO:HI:N> Report Betti numbers at N levels from LO to HI
     \\                          instead of pairs
     \\  --stats                 Report per-dimension summary statistics of the
@@ -56,6 +59,8 @@ const Config = struct {
     precision: u8 = 4,
     betti_curve: ?ztopo.vectorize.Grid = null,
     stats: bool = false,
+    cycles: bool = false,
+    raw_cycles: bool = false,
     grid_scale: GridScale = .alpha,
     select: Selection = .{},
     radius: ?f64 = null,
@@ -167,6 +172,10 @@ fn parseArgs(args: []const []const u8, config: *Config) Action {
         } else if (eql(u8, a, "--betti-curve")) {
             const v = nextValue(args, &i);
             config.betti_curve = parseGrid(v) orelse fail("invalid --betti-curve, expected LO:HI:N: {s}", .{v});
+        } else if (eql(u8, a, "--cycles")) {
+            config.cycles = true;
+        } else if (eql(u8, a, "--raw-cycles")) {
+            config.raw_cycles = true;
         } else if (eql(u8, a, "--stats")) {
             config.stats = true;
         } else if (eql(u8, a, "--grid-scale")) {
@@ -196,8 +205,9 @@ fn parseArgs(args: []const []const u8, config: *Config) Action {
             config.path = a;
         }
     }
-    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats);
-    if (modes > 1) fail("--voids, --betti-curve and --stats are exclusive", .{});
+    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles);
+    if (modes > 1) fail("--voids, --cycles, --betti-curve and --stats are exclusive", .{});
+    if (config.cycles and config.dim == 0) fail("--cycles needs --dim 1 or 2", .{});
     return .run;
 }
 
@@ -387,6 +397,117 @@ fn writeBettiCurve(
     }
 }
 
+fn sameResidue(a: ztopo.input.Atom, b: ztopo.input.Atom) bool {
+    return a.resseq == b.resseq and a.icode == b.icode and std.mem.eql(u8, &a.chain, &b.chain);
+}
+
+/// Residues of `ids` in order of first appearance, each listed once.
+fn writeResidues(w: *std.Io.Writer, atoms: []const ztopo.input.Atom, ids: []const u32) !void {
+    var first = true;
+    for (ids, 0..) |ai, k| {
+        const a = atoms[ai];
+        var seen = false;
+        for (ids[0..k]) |bi| {
+            if (sameResidue(a, atoms[bi])) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try w.print("{s}:{s}{d}", .{
+            std.mem.trimEnd(u8, &a.chain, " "),
+            std.mem.trimEnd(u8, &a.resname, " "),
+            a.resseq,
+        });
+    }
+}
+
+/// One row per H1/H2 pair with a representative cycle. H1 cycles are
+/// written as closed loops of atoms (several loops separated by `|`), H2
+/// cycles as the atoms of their triangles. Returns the pairs per dimension.
+fn writeCycles(
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    atoms: []const ztopo.input.Atom,
+    points: []const ztopo.Vec3,
+    analysis: ztopo.Analysis,
+    config: Config,
+) ![3]usize {
+    const cyc = ztopo.cycles;
+    const simplices = analysis.filtration.simplices;
+    const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+    var reported: [3]usize = .{ 0, 0, 0 };
+
+    var index: ?cyc.EdgeIndex = null;
+    defer if (index) |*ix| ix.deinit(allocator);
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(allocator);
+
+    try w.writeAll("dim\tbirth\tdeath\tpersistence\tsimplices\tloops\tlength\tatoms\tresidues\n");
+    for (analysis.homology.pairs, 0..) |p, pi| {
+        if (p.dim != 1 and p.dim != 2) continue;
+        if (config.dim) |d| {
+            if (p.dim != d) continue;
+        }
+        if (p.isEssential() or !(p.death - p.birth > config.min_persistence)) continue;
+        var cycle = cyc.representative(allocator, analysis.homology, pi) catch |err| switch (err) {
+            error.CycleNotStored => continue,
+            else => |e| return e,
+        };
+        defer cycle.deinit(allocator);
+        reported[p.dim] += 1;
+
+        try w.print("{d}\t", .{p.dim});
+        for ([_]f64{ p.birth, p.death, p.death - p.birth }) |x| {
+            try w.printFloat(x, prec);
+            try w.writeByte('\t');
+        }
+        ids.clearRetainingCapacity();
+        if (p.dim == 1) {
+            var shortened: ?cyc.Shortened = null;
+            defer if (shortened) |*s| s.deinit(allocator);
+            if (!config.raw_cycles) {
+                if (index == null) index = try cyc.EdgeIndex.init(allocator, simplices);
+                shortened = try cyc.shorten(allocator, &index.?, points, simplices, p, cycle);
+            }
+            const used = if (shortened) |s| s.cycle else cycle;
+            const loops = try cyc.loops(allocator, points, simplices, used);
+            defer cyc.freeLoops(allocator, loops);
+            var total: f64 = 0.0;
+            for (loops) |l| total += l.length;
+            try w.print("{d}\t{d}\t", .{ used.simplices.len, loops.len });
+            try w.printFloat(total, prec);
+            try w.writeByte('\t');
+            for (loops, 0..) |l, li| {
+                if (li > 0) try w.writeByte('|');
+                for (l.vertices, 0..) |v, k| {
+                    if (k > 0) try w.writeByte(',');
+                    try writeAtoms(w, atoms, .{ .dim = 0, .vertices = .{ v, 0, 0, 0 }, .value = 0.0 });
+                }
+                try ids.appendSlice(allocator, l.vertices);
+            }
+        } else {
+            for (cycle.simplices) |si| try ids.appendSlice(allocator, simplices[si].vertices[0..3]);
+            std.mem.sort(u32, ids.items, {}, std.sort.asc(u32));
+            var n: usize = 0;
+            for (ids.items) |v| {
+                if (n == 0 or ids.items[n - 1] != v) {
+                    ids.items[n] = v;
+                    n += 1;
+                }
+            }
+            ids.shrinkRetainingCapacity(n);
+            try w.print("{d}\t-\t-\t{d}", .{ cycle.simplices.len, n });
+        }
+        try w.writeByte('\t');
+        try writeResidues(w, atoms, ids.items);
+        try w.writeByte('\n');
+    }
+    return reported;
+}
+
 /// One row per homology dimension, in alpha units (A^2).
 fn writeStats(w: *std.Io.Writer, pairs: []const ztopo.persistence.Pair, config: Config) !void {
     const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
@@ -422,7 +543,11 @@ fn run(init: std.process.Init, config: Config) !void {
     defer allocator.free(points);
     for (atoms, points) |a, *p| p.* = a.pos;
 
-    var analysis = ztopo.analyze(allocator, points, radii, config.probe) catch |err|
+    const homology_options: ztopo.persistence.Options = .{
+        .keep_cycles = config.cycles,
+        .cycle_min_persistence = config.min_persistence,
+    };
+    var analysis = ztopo.pipeline.analyzeWith(allocator, points, radii, config.probe, homology_options) catch |err|
         fail("{s}: analysis failed: {s}", .{ path, @errorName(err) });
     defer analysis.deinit(allocator);
 
@@ -439,6 +564,8 @@ fn run(init: std.process.Init, config: Config) !void {
         try writeBettiCurve(allocator, w, analysis.homology.pairs, grid, config);
     } else if (config.stats) {
         try writeStats(w, analysis.homology.pairs, config);
+    } else if (config.cycles) {
+        reported = try writeCycles(allocator, w, atoms, points, analysis, config);
     } else {
         try w.writeAll("dim\tbirth\tdeath\tpersistence\tbirth_radius\tdeath_radius\tbirth_atoms\tdeath_atoms\n");
         const simplices = analysis.filtration.simplices;
@@ -603,4 +730,11 @@ test "parseGrid" {
     try std.testing.expect(parseGrid("0:1:0") == null);
     try std.testing.expect(parseGrid("0:1:5:6") == null);
     try std.testing.expect(parseGrid("a:1:5") == null);
+}
+
+test "parseArgs: cycle options" {
+    var config: Config = .{};
+    _ = parseArgs(&.{ "ztopo", "--cycles", "--raw-cycles", "--dim", "1", "--min-persistence", "2", "a.pdb" }, &config);
+    try std.testing.expect(config.cycles and config.raw_cycles);
+    try std.testing.expectEqual(@as(?u8, 1), config.dim);
 }

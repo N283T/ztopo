@@ -29,3 +29,5 @@
   `persistence.computeWithOptions` with `keep_cycles`): ordered vertex loops
   with lengths, an optional homology-preserving shortening, and per-atom
   participation counts.
+- `--cycles`: representative cycles of H1 and H2 pairs as atom loops and
+  lining residues.
