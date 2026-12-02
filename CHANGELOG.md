@@ -13,4 +13,6 @@
   `.xyzr` input, and element van der Waals radii.
 - CLI writing persistence pairs as TSV with the birth and death atoms.
 - `--voids`: enclosed cavities at `--level` with lining residues.
+- `--measure`: analytic union-of-balls volume and area (angle-weighted
+  inclusion-exclusion over the dual complex), total and per atom in the API.
 - `scripts/compare_gudhi.py` to check pairs against GUDHI.

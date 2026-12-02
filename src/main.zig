@@ -24,6 +24,7 @@ const usage_text =
     \\  --no-hetatm             Drop HETATM records
     \\  --water                 Keep water
     \\  --altloc <first|occupancy|all>  Alternate location policy [first]
+    \\  --measure               Add union-of-balls volume and area to the summary
     \\  --precision <N>         Decimal places in the output [4]
     \\  --quiet                 No summary on stderr
     \\  -h, --help              Show help
@@ -38,6 +39,7 @@ const Config = struct {
     dim: ?u8 = null,
     quiet: bool = false,
     voids: bool = false,
+    measure: bool = false,
     level: f64 = 0.0,
     precision: u8 = 4,
     input: ztopo.input.Options = .{},
@@ -99,6 +101,8 @@ fn parseArgs(args: []const []const u8, config: *Config) Action {
                 .all
             else
                 fail("invalid --altloc: {s}", .{v});
+        } else if (eql(u8, a, "--measure")) {
+            config.measure = true;
         } else if (eql(u8, a, "--voids")) {
             config.voids = true;
         } else if (eql(u8, a, "--level")) {
@@ -323,6 +327,15 @@ fn run(init: std.process.Init, config: Config) !void {
             std.debug.print("voids reported: {d}\n", .{n_voids});
         } else {
             std.debug.print("pairs reported: H0={d} H1={d} H2={d}\n", .{ reported[0], reported[1], reported[2] });
+        }
+        if (config.measure) {
+            const weights = try allocator.alloc(f64, radii.len);
+            defer allocator.free(weights);
+            for (radii, weights) |rad, *wt| wt.* = ztopo.radii.weight(rad, config.probe);
+            var m = ztopo.measure.unionOfBalls(allocator, points, weights, analysis.filtration.simplices) catch |err|
+                fail("{s}: measure failed: {s}", .{ path, @errorName(err) });
+            defer m.deinit(allocator);
+            std.debug.print("union of balls: volume={d:.3} A^3 area={d:.3} A^2\n", .{ m.volume, m.area });
         }
         const r = analysis.report;
         if (!r.ok()) {

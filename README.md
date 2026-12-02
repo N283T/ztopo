@@ -31,6 +31,10 @@ empty tetrahedra of each void, their volume, the persistence pair of the void
 and the lining residues. With `--probe 1.4` these are the cavities a water
 probe cannot leave.
 
+`--measure` adds the exact volume and surface area of the union of balls to
+the summary; with `--probe 1.4` the area is the solvent accessible surface
+area.
+
 Input is PDB or mmCIF (optionally gzipped), or a `.xyzr` text file with
 `x y z radius` per line. Run `ztopo --help` for the selection options
 (model, hydrogens, HETATM, water, altloc) and `--probe`.
@@ -44,11 +48,11 @@ Done:
 - Weighted alpha complex and alpha filtration
 - Persistent homology (H0/H1/H2) of the alpha filtration over Z/2
 - Enclosed cavities at a level, tied to their H2 pairs, with lining residues
+- Analytic volume and surface area of the union of balls
 
 Planned:
 
 - Tunnels/loops (H1) as features with representative cycles
-- Alpha-shape measures: exact union-of-balls volume and area
 - Exact predicates
 
 ## Validation
