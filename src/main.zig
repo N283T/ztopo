@@ -358,3 +358,38 @@ pub fn main(init: std.process.Init) !void {
         },
     }
 }
+
+test "parseXyzr: comments, separators and blank lines" {
+    const allocator = std.testing.allocator;
+    var loaded = try parseXyzr(allocator, "# balls\n0 0 0 1.5\n\n1.0,2.0,3.0,2  # second\r\n\t4 5 6 0\n");
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), loaded.atoms.len);
+    try std.testing.expectEqual([3]f64{ 1.0, 2.0, 3.0 }, loaded.atoms[1].pos);
+    try std.testing.expectEqual(@as(f64, 2.0), loaded.radii[1]);
+    try std.testing.expectEqual(@as(u32, 3), loaded.atoms[2].serial);
+}
+
+test "parseXyzr: rejects malformed lines" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidXyzr, parseXyzr(allocator, "0 0 0\n"));
+    try std.testing.expectError(error.InvalidXyzr, parseXyzr(allocator, "0 0 0 1 2\n"));
+    try std.testing.expectError(error.InvalidXyzr, parseXyzr(allocator, "0 0 x 1\n"));
+    try std.testing.expectError(error.InvalidXyzr, parseXyzr(allocator, "0 0 0 -1\n"));
+}
+
+test "parseArgs: options and input path" {
+    var config: Config = .{};
+    const action = parseArgs(&.{ "ztopo", "--probe", "1.4", "--voids", "--level", "-0.5", "--altloc", "occupancy", "a.cif" }, &config);
+    try std.testing.expectEqual(Action.run, action);
+    try std.testing.expectEqual(@as(f64, 1.4), config.probe);
+    try std.testing.expect(config.voids);
+    try std.testing.expectEqual(@as(f64, -0.5), config.level);
+    try std.testing.expectEqual(ztopo.input.AltlocPolicy.highest_occupancy, config.input.altloc);
+    try std.testing.expectEqualStrings("a.cif", config.path.?);
+    try std.testing.expectEqual(Action.version, parseArgs(&.{ "ztopo", "-V" }, &config));
+}
+
+test "radiusScale is a signed square root" {
+    try std.testing.expectEqual(@as(f64, 2.0), radiusScale(4.0));
+    try std.testing.expectEqual(@as(f64, -3.0), radiusScale(-9.0));
+}
