@@ -274,6 +274,168 @@ fn findSharedRidge(facets: []const Facet, fi: u32, fj: u32) ?u8 {
     return null;
 }
 
+fn hasNeighbor(f: Facet, other: u32) bool {
+    for (f.neighbors) |ni| {
+        if (ni == other) return true;
+    }
+    return false;
+}
+
+// ===== Outside sets =====
+
+/// Per-facet bookkeeping kept alongside `Facet` (same index).
+const FacetAux = struct {
+    /// First point of this facet's outside list, linked through `next_point`.
+    head: u32 = NO_INDEX,
+    /// Furthest outside point (ties: lowest index) and its distance.
+    best: u32 = NO_INDEX,
+    best_dist: f64 = 0.0,
+    /// Scratch flag for the visibility search; false between iterations.
+    visited: bool = false,
+};
+
+fn pushOutside(aux: []FacetAux, point_facet: []u32, next_point: []u32, fi: u32, pi: u32, d: f64) void {
+    const a = &aux[fi];
+    next_point[pi] = a.head;
+    a.head = pi;
+    point_facet[pi] = fi;
+    if (a.best == NO_INDEX or d > a.best_dist or (d == a.best_dist and pi < a.best)) {
+        a.best = pi;
+        a.best_dist = d;
+    }
+}
+
+/// Remove the furthest point of facet `fi` from its outside list and
+/// recompute the furthest of the remaining ones.
+fn removeFurthest(
+    facets: []const Facet,
+    aux: []FacetAux,
+    points: []const Vec4,
+    point_facet: []u32,
+    next_point: []u32,
+    fi: u32,
+) void {
+    const a = &aux[fi];
+    const gone = a.best;
+    var link: *u32 = &a.head;
+    a.best = NO_INDEX;
+    a.best_dist = 0.0;
+    while (link.* != NO_INDEX) {
+        const pi = link.*;
+        if (pi == gone) {
+            link.* = next_point[pi];
+            next_point[pi] = NO_INDEX;
+            point_facet[pi] = NO_INDEX;
+            continue;
+        }
+        const d = distToFacet(facets[fi], points[pi]);
+        if (a.best == NO_INDEX or d > a.best_dist or (d == a.best_dist and pi < a.best)) {
+            a.best = pi;
+            a.best_dist = d;
+        }
+        link = &next_point[pi];
+    }
+}
+
+/// Binary max-heap ordered by distance, then by lowest point index.
+const ApexHeap = struct {
+    const Entry = struct { dist: f64, point: u32, facet: u32 };
+
+    items: ArrayList(Entry) = .empty,
+
+    fn deinit(self: *ApexHeap, allocator: Allocator) void {
+        self.items.deinit(allocator);
+    }
+
+    fn before(a: Entry, b: Entry) bool {
+        return a.dist > b.dist or (a.dist == b.dist and a.point < b.point);
+    }
+
+    fn push(self: *ApexHeap, allocator: Allocator, e: Entry) !void {
+        try self.items.append(allocator, e);
+        const h = self.items.items;
+        var i = h.len - 1;
+        while (i > 0) {
+            const parent = (i - 1) / 2;
+            if (!before(e, h[parent])) break;
+            h[i] = h[parent];
+            i = parent;
+        }
+        h[i] = e;
+    }
+
+    fn pop(self: *ApexHeap) ?Entry {
+        const h = self.items.items;
+        if (h.len == 0) return null;
+        const top = h[0];
+        const last = h[h.len - 1];
+        self.items.items.len -= 1;
+        const len = h.len - 1;
+        if (len > 0) {
+            var i: usize = 0;
+            while (true) {
+                var child = 2 * i + 1;
+                if (child >= len) break;
+                if (child + 1 < len and before(h[child + 1], h[child])) child += 1;
+                if (!before(h[child], last)) break;
+                h[i] = h[child];
+                i = child;
+            }
+            h[i] = last;
+        }
+        return top;
+    }
+};
+
+/// Open-addressing map from an unordered vertex pair to a (facet, ridge)
+/// slot, cleared in O(1) between cones by bumping a stamp.
+const RidgeTable = struct {
+    const Slot = struct { key: u64 = 0, stamp: u32 = 0, facet: u32 = 0, pos: u8 = 0 };
+
+    slots: []Slot = &.{},
+    stamp: u32 = 0,
+    shift: u6 = 0,
+
+    fn deinit(self: *RidgeTable, allocator: Allocator) void {
+        allocator.free(self.slots);
+    }
+
+    /// Start a new cone that will insert at most `count` ridges.
+    fn begin(self: *RidgeTable, allocator: Allocator, count: usize) !void {
+        const want = @max(16, std.math.ceilPowerOfTwoAssert(usize, count * 2));
+        if (want > self.slots.len) {
+            const grown = try allocator.alloc(Slot, want);
+            allocator.free(self.slots);
+            self.slots = grown;
+            @memset(self.slots, .{});
+            self.stamp = 0;
+            self.shift = @intCast(64 - @as(u32, math.log2_int(usize, want)));
+        }
+        self.stamp +%= 1;
+        if (self.stamp == 0) {
+            @memset(self.slots, .{});
+            self.stamp = 1;
+        }
+    }
+
+    fn getOrPut(self: *RidgeTable, a: u32, b: u32) struct { slot: *Slot, found: bool } {
+        const lo = @min(a, b);
+        const hi = @max(a, b);
+        const key = (@as(u64, lo) << 32) | hi;
+        const mask = self.slots.len - 1;
+        var i: usize = @intCast((key *% 0x9e3779b97f4a7c15) >> self.shift);
+        while (true) : (i = (i + 1) & mask) {
+            const s = &self.slots[i];
+            if (s.stamp != self.stamp) {
+                s.stamp = self.stamp;
+                s.key = key;
+                return .{ .slot = s, .found = false };
+            }
+            if (s.key == key) return .{ .slot = s, .found = true };
+        }
+    }
+};
+
 // ===== Hull builder =====
 
 pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
@@ -337,11 +499,25 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
         }
     }
 
-    // ---- Per-point assignment: which facet each point is "outside" of ----
-    // point_facet[i] = facet index this point is assigned to, or NO_INDEX
+    // ---- Outside sets ----
+    // Every point that is above some facet is kept in the outside list of
+    // the facet it is furthest above. Lists are singly linked through
+    // `next_point`; `point_facet[i]` is the owning facet or NO_INDEX.
     const point_facet = try allocator.alloc(u32, n);
     defer allocator.free(point_facet);
     @memset(point_facet, NO_INDEX);
+    const next_point = try allocator.alloc(u32, n);
+    defer allocator.free(next_point);
+    @memset(next_point, NO_INDEX);
+
+    var aux: ArrayList(FacetAux) = .empty;
+    defer aux.deinit(allocator);
+    try aux.appendNTimes(allocator, .{}, facets.items.len);
+
+    // Max-heap of (distance, point) over the furthest point of each facet,
+    // with lazy deletion: entries are validated when popped.
+    var heap: ApexHeap = .{};
+    defer heap.deinit(allocator);
 
     // Assign non-simplex points to their best (furthest) facet
     for (0..n) |pi| {
@@ -363,7 +539,14 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
                 best_f = @intCast(fi);
             }
         }
-        point_facet[pi] = best_f;
+        if (best_f != NO_INDEX) {
+            pushOutside(aux.items, point_facet, next_point, best_f, @intCast(pi), best_d);
+        }
+    }
+    for (aux.items, 0..) |a, fi| {
+        if (a.head != NO_INDEX) {
+            try heap.push(allocator, .{ .dist = a.best_dist, .point = a.best, .facet = @intCast(fi) });
+        }
     }
 
     // ---- Main Quickhull loop ----
@@ -377,50 +560,33 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
     defer new_facets_buf.deinit(allocator);
     var orphan_pts = ArrayList(u32).empty;
     defer orphan_pts.deinit(allocator);
+    var ridge_table: RidgeTable = .{};
+    defer ridge_table.deinit(allocator);
 
-    // Visited flag array for BFS -- hoisted out of the loop to reduce allocation pressure.
-    // Reallocated only when facet count exceeds current capacity.
-    var visited = try allocator.alloc(bool, facets.items.len);
-    defer allocator.free(visited);
+    // Slots of deleted facets, reused for new facets. A slot is only recycled
+    // while every neighbor link is known to be mutual, so that no live facet
+    // can still point at it; `links_clean` is cleared for good the first time
+    // a degenerate configuration breaks that, and deleted facets then simply
+    // stay in place as tombstones.
+    var free_slots = ArrayList(u32).empty;
+    defer free_slots.deinit(allocator);
+    var links_clean = true;
 
-    while (true) {
-        // Find the facet with the furthest outside point
-        var apex: u32 = NO_INDEX;
-        var apex_dist: f64 = 0.0;
-        var start_facet: u32 = NO_INDEX;
+    while (heap.pop()) |top| {
+        // The next apex is the outside point furthest above its facet over
+        // all facets (ties: lowest point index). Stale heap entries are
+        // skipped: the facet was deleted, recycled, or its furthest point
+        // has changed.
+        const apex = top.point;
+        const start_facet = top.facet;
+        if (point_facet[apex] != start_facet) continue;
+        if (aux.items[start_facet].best != apex or aux.items[start_facet].best_dist != top.dist) continue;
 
-        for (0..n) |pi| {
-            const fi = point_facet[pi];
-            if (fi == NO_INDEX) continue;
-            if (facets.items[fi].deleted) {
-                point_facet[pi] = NO_INDEX;
-                continue;
-            }
-            const d = distToFacet(facets.items[fi], points[pi]);
-            if (d > apex_dist) {
-                apex_dist = d;
-                apex = @intCast(pi);
-                start_facet = fi;
-            }
-        }
-        if (apex == NO_INDEX) break;
-
-        // Remove apex from outside set
-        point_facet[apex] = NO_INDEX;
-
-        // BFS: find all visible facets from apex
+        // DFS: find all visible facets from apex
         visible_set.clearRetainingCapacity();
         visit_stack.clearRetainingCapacity();
 
-        // Grow visited array if facet count exceeds current capacity
-        if (facets.items.len > visited.len) {
-            const new_visited = try allocator.alloc(bool, facets.items.len);
-            allocator.free(visited);
-            visited = new_visited;
-        }
-        @memset(visited[0..facets.items.len], false);
-
-        visited[start_facet] = true;
+        aux.items[start_facet].visited = true;
         try visit_stack.append(allocator, start_facet);
 
         while (visit_stack.items.len > 0) {
@@ -429,10 +595,10 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
 
             for (facets.items[fi].neighbors) |ni| {
                 if (ni == NO_INDEX or ni >= facets.items.len) continue;
-                if (visited[ni] or facets.items[ni].deleted) continue;
+                if (aux.items[ni].visited or facets.items[ni].deleted) continue;
                 const d = distToFacet(facets.items[ni], points[apex]);
                 if (d > -merge_tol) {
-                    visited[ni] = true;
+                    aux.items[ni].visited = true;
                     try visit_stack.append(allocator, ni);
                 }
             }
@@ -445,7 +611,7 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
                 const ni = facets.items[vi].neighbors[ri];
                 if (ni == NO_INDEX or ni >= facets.items.len) continue;
                 if (facets.items[ni].deleted) continue;
-                if (!visited[ni]) {
+                if (!aux.items[ni].visited) {
                     // ni is NOT visible -> this is a horizon ridge
                     var nb_ridge: u8 = 0;
                     for (0..4) |nri| {
@@ -465,18 +631,30 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
         }
 
         if (horizon_buf.items.len < 4) {
-            // Degenerate case: cannot build cone, skip this point
+            // Degenerate case: cannot build cone, skip this point.
+            // Drop it from its outside list and requeue the facet.
+            for (visible_set.items) |vi| aux.items[vi].visited = false;
+            removeFurthest(facets.items, aux.items, points, point_facet, next_point, start_facet);
+            const a = aux.items[start_facet];
+            if (a.head != NO_INDEX) {
+                try heap.push(allocator, .{ .dist = a.best_dist, .point = a.best, .facet = start_facet });
+            }
             continue;
         }
 
         // Collect orphaned outside points from visible facets
         orphan_pts.clearRetainingCapacity();
-        for (0..n) |pi| {
-            if (point_facet[pi] == NO_INDEX) continue;
-            if (visited[point_facet[pi]]) {
-                try orphan_pts.append(allocator, @intCast(pi));
+        for (visible_set.items) |vi| {
+            var pi = aux.items[vi].head;
+            while (pi != NO_INDEX) {
+                const next = next_point[pi];
                 point_facet[pi] = NO_INDEX;
+                next_point[pi] = NO_INDEX;
+                if (pi != apex) try orphan_pts.append(allocator, pi);
+                pi = next;
             }
+            aux.items[vi].head = NO_INDEX;
+            aux.items[vi].best = NO_INDEX;
         }
 
         // Build cone: one new facet per horizon ridge
@@ -493,36 +671,61 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
 
             const new_verts = [4]u32{ ridge_verts[0], ridge_verts[1], ridge_verts[2], apex };
             const hp = computeHyperplane(points, new_verts, interior);
-            const new_fi: u32 = @intCast(facets.items.len);
-
-            try facets.append(allocator, .{
+            const new_facet: Facet = .{
                 .vertices = new_verts,
                 .normal = hp.normal,
                 .offset = hp.offset,
                 .neighbors = .{ NO_INDEX, NO_INDEX, NO_INDEX, NO_INDEX },
                 .deleted = false,
-            });
+            };
+            var new_fi: u32 = undefined;
+            if (free_slots.pop()) |slot| {
+                new_fi = slot;
+                facets.items[slot] = new_facet;
+                aux.items[slot] = .{};
+            } else {
+                new_fi = @intCast(facets.items.len);
+                try facets.append(allocator, new_facet);
+                try aux.append(allocator, .{});
+            }
 
             // Connect to horizon neighbor
             if (findSharedRidge(facets.items, new_fi, hr.neighbor_facet)) |rp| {
+                const back = &facets.items[hr.neighbor_facet].neighbors[hr.neighbor_ridge_pos];
+                // The neighbor's slot must still hold the visible facet;
+                // otherwise two horizon ridges share it and a link is lost.
+                if (back.* != hr.visible_facet) links_clean = false;
                 facets.items[new_fi].neighbors[rp] = hr.neighbor_facet;
-                facets.items[hr.neighbor_facet].neighbors[hr.neighbor_ridge_pos] = new_fi;
+                back.* = new_fi;
+            } else {
+                links_clean = false;
             }
 
             try new_facets_buf.append(allocator, new_fi);
         }
 
-        // Connect new facets to each other
-        for (new_facets_buf.items, 0..) |fi, i| {
-            for (new_facets_buf.items[i + 1 ..]) |fj| {
-                if (findSharedRidge(facets.items, fi, fj)) |ri| {
-                    if (facets.items[fi].neighbors[ri] == NO_INDEX) {
-                        if (findSharedRidge(facets.items, fj, fi)) |rj| {
-                            if (facets.items[fj].neighbors[rj] == NO_INDEX) {
-                                facets.items[fi].neighbors[ri] = fj;
-                                facets.items[fj].neighbors[rj] = fi;
-                            }
-                        }
+        // Connect new facets to each other. Two cone facets meet in a ridge
+        // that contains the apex, so the two other ridge vertices identify it.
+        try ridge_table.begin(allocator, new_facets_buf.items.len * 3);
+        for (new_facets_buf.items) |fi| {
+            const v = facets.items[fi].vertices;
+            // New facets are (r0, r1, r2, apex); ridge i omits vertex i.
+            inline for (.{ [2]u8{ 1, 2 }, [2]u8{ 0, 2 }, [2]u8{ 0, 1 } }, 0..) |pair, ri| {
+                const entry = ridge_table.getOrPut(v[pair[0]], v[pair[1]]);
+                if (!entry.found) {
+                    entry.slot.facet = fi;
+                    entry.slot.pos = ri;
+                } else {
+                    const fj = entry.slot.facet;
+                    const rj = entry.slot.pos;
+                    if (facets.items[fj].neighbors[rj] != NO_INDEX) {
+                        // Ridge already paired (non-manifold cone): start a
+                        // new pair, like the first-come pairwise matching did.
+                        entry.slot.facet = fi;
+                        entry.slot.pos = ri;
+                    } else if (!hasNeighbor(facets.items[fi], fj)) {
+                        facets.items[fi].neighbors[ri] = fj;
+                        facets.items[fj].neighbors[rj] = fi;
                     }
                 }
             }
@@ -531,7 +734,9 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
         // Mark visible facets as deleted
         for (visible_set.items) |vi| {
             facets.items[vi].deleted = true;
+            aux.items[vi].visited = false;
         }
+        if (links_clean) try free_slots.appendSlice(allocator, visible_set.items);
 
         // Redistribute orphaned points to new facets
         for (orphan_pts.items) |pi| {
@@ -544,22 +749,34 @@ pub fn buildHull(allocator: Allocator, points: []const Vec4) !HullResult {
                     best_f = fi;
                 }
             }
-            point_facet[pi] = best_f;
+            if (best_f != NO_INDEX) {
+                pushOutside(aux.items, point_facet, next_point, best_f, pi, best_d);
+            }
+        }
+        for (new_facets_buf.items) |fi| {
+            const a = aux.items[fi];
+            if (a.head != NO_INDEX) {
+                try heap.push(allocator, .{ .dist = a.best_dist, .point = a.best, .facet = fi });
+            }
         }
     }
 
     // ---- Collect non-deleted facets ----
-    var result = ArrayList(Facet).empty;
-    defer result.deinit(allocator);
-
+    var live: usize = 0;
+    for (facets.items) |f| {
+        if (!f.deleted) live += 1;
+    }
+    const result = try allocator.alloc(Facet, live);
+    live = 0;
     for (facets.items) |f| {
         if (!f.deleted) {
-            try result.append(allocator, f);
+            result[live] = f;
+            live += 1;
         }
     }
 
     return .{
-        .facets = try result.toOwnedSlice(allocator),
+        .facets = result,
         .allocator = allocator,
     };
 }

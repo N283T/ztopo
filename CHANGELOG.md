@@ -15,4 +15,5 @@
 - `--voids`: enclosed cavities at `--level` with lining residues.
 - `--measure`: analytic union-of-balls volume and area (angle-weighted
   inclusion-exclusion over the dual complex), total and per atom in the API.
+- Quickhull with per-facet outside sets (near-linear in practice).
 - `scripts/compare_gudhi.py` to check pairs against GUDHI.

@@ -63,9 +63,10 @@ carrying their own triangulation.
 - **Attachment tests are floating point.** A simplex whose opposite vertex
   lies within rounding of its orthosphere may be classified either way; the
   value then differs only by rounding, but the birth/death simplex can.
-- **Hull scaling.** The Quickhull main loop rescans all points per
-  iteration (quadratic). 17k atoms take about a second; 100k+ will need
-  outside-set lists per facet.
+- **Scaling.** The hull keeps per-facet outside sets and is no longer
+  quadratic: 17k atoms take about 0.2 s and 300k random balls about 9 s,
+  spread evenly over triangulation, verification, filtration and reduction.
+  Peak memory at 300k is about 2 GB and has not been profiled.
 - **Features.** Voids at a level are the components of empty tetrahedra
   that do not reach the hull boundary (`voids.zig`); their count equals b2
   and each maps to its H2 pair through its last tetrahedron. Reported volume
