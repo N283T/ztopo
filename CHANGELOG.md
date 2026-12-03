@@ -65,6 +65,9 @@
   `--layers`, `--silhouette` and `--power`: persistence landscapes and
   silhouettes on a grid, checked against GUDHI
   (`scripts/compare_landscape.py`).
+- Persistent homology over Z/p (`persistence.Options.coefficient`, `--coeff`),
+  checked against GUDHI's `homology_coeff_field` (`scripts/compare_coeff.py`).
+  Representative cycles stay Z/2 only.
 
 ### Changed
 

@@ -63,6 +63,7 @@ const usage_text =
     \\                          and radii are ignored
     \\  --rips-dim <1|2|3>      Largest simplices of --rips; homology is reported
     \\                          below this dimension [2]
+    \\  --coeff <P>             Coefficient field Z/P of the homology, P prime [2]
     \\  --atoms <NAMES>         Keep only atoms with these names, e.g. CA or N,CA,C
     \\  --elements <SYMBOLS>    Keep only these elements, e.g. C,N
     \\  --chains <IDS>          Keep only these chains
@@ -122,6 +123,7 @@ const Config = struct {
     distance: ?[]const u8 = null,
     rips: ?f64 = null,
     rips_dim: u8 = 2,
+    coeff: u16 = 2,
     /// Diagram of the `distance` structure, computed once per run.
     reference: []const ztopo.persistence.Pair = &.{},
     cycles: bool = false,
@@ -293,6 +295,11 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
             const v = nextValue(args, &i);
             config.rips_dim = std.fmt.parseInt(u8, v, 10) catch fail("invalid --rips-dim: {s}", .{v});
             if (config.rips_dim < 1 or config.rips_dim > 3) fail("--rips-dim must be 1, 2 or 3", .{});
+        } else if (eql(u8, a, "--coeff")) {
+            const v = nextValue(args, &i);
+            config.coeff = std.fmt.parseInt(u16, v, 10) catch fail("invalid --coeff: {s}", .{v});
+            if (!ztopo.persistence.isValidCoefficient(config.coeff))
+                fail("--coeff must be a prime below {d}", .{ztopo.persistence.max_coefficient});
         } else if (eql(u8, a, "--distance")) {
             config.distance = nextValue(args, &i);
         } else if (eql(u8, a, "--sigma")) {
@@ -360,6 +367,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
         fail("--start, --stop and --stride need --traj", .{});
     if (config.traj != null and config.measure) fail("--measure does not apply to --traj", .{});
     if (config.persistent and config.laplacian == null) fail("--persistent needs --laplacian", .{});
+    if (config.cycles and config.coeff != 2) fail("--cycles needs --coeff 2", .{});
     if (config.cycles and config.dim == 0) fail("--cycles needs --dim 1 or 2", .{});
     return .run;
 }
@@ -1028,6 +1036,7 @@ fn analyzePoints(
     const homology_options: ztopo.persistence.Options = .{
         .keep_cycles = config.cycles,
         .cycle_min_persistence = config.min_persistence,
+        .coefficient = config.coeff,
     };
     var analysis = computeAnalysis(allocator, points, radii, config, homology_options) catch |err| switch (err) {
         error.TooManySimplices => return report(
@@ -1141,7 +1150,7 @@ fn referencePairs(arena: std.mem.Allocator, io: std.Io, path: []const u8, config
     if (loaded.atoms.len == 0) fail("{s}: no atoms selected", .{path});
     const points = try arena.alloc(ztopo.Vec3, loaded.atoms.len);
     for (loaded.atoms, points) |a, *p| p.* = a.pos;
-    const analysis = computeAnalysis(arena, points, loaded.radii, config, .{}) catch |err|
+    const analysis = computeAnalysis(arena, points, loaded.radii, config, .{ .coefficient = config.coeff }) catch |err|
         fail("{s}: analysis failed: {s}", .{ path, @errorName(err) });
     return keptPairs(arena, analysis.homology.pairs, config.min_persistence);
 }

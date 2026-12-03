@@ -158,7 +158,8 @@ Done:
 - Regular (weighted Delaunay) triangulation of atoms with van der Waals or
   probe-inflated radii
 - Weighted alpha complex and alpha filtration
-- Persistent homology (H0/H1/H2) of the alpha filtration over Z/2
+- Persistent homology (H0/H1/H2) of the alpha filtration over Z/2 or Z/p
+  (`--coeff`; representative cycles need Z/2)
 - Enclosed cavities at a level, tied to their H2 pairs, with lining residues
 - Analytic volume and surface area of the union of balls
 - Representative cycles for H1 and H2 pairs
