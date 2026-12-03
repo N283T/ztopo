@@ -11,6 +11,15 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    // Only the CLI reads trajectories. `io_only` exposes just ztraj's
+    // `ztraj-io` module, so ztraj's own (lazy) zsasa dependency is never
+    // fetched.
+    const ztraj_io = b.dependency("ztraj", .{
+        .target = target,
+        .optimize = optimize,
+        .io_only = true,
+    }).module("ztraj-io");
+
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
 
@@ -22,6 +31,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "ztopo", .module = mod },
+                .{ .name = "ztraj-io", .module = ztraj_io },
                 .{ .name = "build_options", .module = options.createModule() },
             },
         }),

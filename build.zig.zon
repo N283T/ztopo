@@ -2,6 +2,13 @@
     .name = .ztopo,
     .version = "0.0.1",
     .fingerprint = 0x20a4b19a81960913,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Trajectory readers for the CLI. The library module does not use it.
+        .ztraj = .{
+            .url = "git+https://github.com/N283T/ztraj.git?ref=v0.10.0#1ed736818aa4d60146241b6c5b4c4f404dc40f79",
+            .hash = "ztraj-0.10.0-gW3cDOmeDwCy10abtoyjL4gCIfsgUioxBupNgcxt0GTK",
+        },
+    },
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "CHANGELOG.md", "DESIGN.md", "LICENSE" },
 }

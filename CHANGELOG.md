@@ -53,6 +53,14 @@
 - Inputs of fewer than five points and points that are exactly coplanar or
   collinear are triangulated in their affine hull (`Triangulation.dim`,
   `Triangulation.cells()`, `alpha.buildCells`) instead of being rejected.
+- `--traj` with `--start`, `--stop` and `--stride`: analyse the frames of an
+  XTC, TRR, DCD or NetCDF trajectory in parallel, using the input structure
+  as topology (readers from `ztraj`'s `ztraj-io` module, a dependency of the
+  CLI only). `input.Atom.index` and `input.Structure.records` map the
+  selected atoms to trajectory atoms.
+- `--format json`: one JSON object per input or frame with the rows of the
+  table.
+- `scripts/compare_traj.py` to check trajectory frames against mdtraj.
 
 ### Changed
 

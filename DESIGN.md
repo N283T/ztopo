@@ -117,6 +117,13 @@ carrying their own triangulation.
   all-atom proteins. An eigenvalue is zero below `1e-10 * max(1, lambda_max)`;
   zero counts match `persistence.betti` and persistent Betti numbers in the
   tests and on random complexes up to 600 balls.
+- **Trajectories and JSON are CLI concerns.** The library takes points and
+  radii. The CLI reads trajectories with `ztraj`'s `ztraj-io` module (its only
+  dependency; the `ztopo` module has none) and uses the input structure as
+  topology: `input.Atom.index` is the atom's record number before filtering,
+  which is its index in a frame. Every report is written as a TSV table and
+  `--format json` converts that table (`table_json.zig`), so both formats
+  carry the same rows and rounding.
 
 ## Open decisions
 

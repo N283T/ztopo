@@ -1,6 +1,8 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const ztopo = @import("ztopo");
+const traj_io = @import("ztraj-io");
+const table_json = @import("table_json.zig");
 
 const usage_text =
     \\ztopo {s} — weighted alpha complexes and persistent homology for structures
@@ -12,6 +14,9 @@ const usage_text =
     \\With several inputs the files are processed in parallel, every row
     \\starts with a "file" column, rows keep the order of the inputs, and a
     \\file that fails is reported on stderr and skipped (exit status 1).
+    \\With --traj the single input is the topology of a trajectory: every
+    \\frame is analysed with the atoms selected from it and every row starts
+    \\with "frame" (0-based) and "time" (ps) columns.
     \\Filtration values are alpha in Angstrom^2: at level alpha each atom is a
     \\ball of squared radius (r_vdw + probe)^2 + alpha, so alpha = 0 is the
     \\molecule itself. A .xyzr file is plain text with "x y z radius" per line.
@@ -56,8 +61,14 @@ const usage_text =
     \\  --chains <IDS>          Keep only these chains
     \\  --radius <A>            Use this radius for every atom (0 gives the
     \\                          unweighted alpha complex)
+    \\  --traj <FILE>           Analyse the frames of this trajectory (.xtc, .trr,
+    \\                          .dcd or .nc); the input structure must list the
+    \\                          same atoms in the same order
+    \\  --start <N>             First frame of --traj, 0-based [0]
+    \\  --stop <N>              Frame of --traj to stop before [end]
+    \\  --stride <N>            Analyse every N-th frame of --traj [1]
     \\  --list <FILE>           Read more input paths from FILE, one per line
-    \\  --jobs <N>              Files processed at once [number of CPUs]
+    \\  --jobs <N>              Files or frames processed at once [number of CPUs]
     \\  --model <N>             Model number to read [1]
     \\  --hydrogens             Keep hydrogen atoms
     \\  --no-hetatm             Drop HETATM records
@@ -65,6 +76,10 @@ const usage_text =
     \\  --altloc <first|occupancy|all>  Alternate location policy [first]
     \\  --measure               Add union-of-balls volume and area to the summary
     \\                          (single input only)
+    \\  --format <tsv|json>     Output format [tsv]. json writes one object per
+    \\                          line for every input or frame, with the rows
+    \\                          of the table under "rows"; "inf" is a string
+    \\                          and a missing value is null
     \\  --precision <N>         Decimal places in the output [4]
     \\  --quiet                 No summary on stderr
     \\  -h, --help              Show help
@@ -75,6 +90,10 @@ const usage_text =
 const Config = struct {
     paths: std.ArrayList([]const u8) = .empty,
     list: ?[]const u8 = null,
+    traj: ?[]const u8 = null,
+    start: usize = 0,
+    stop: ?usize = null,
+    stride: usize = 1,
     jobs: ?usize = null,
     probe: f64 = 0.0,
     min_persistence: f64 = 0.0,
@@ -84,6 +103,7 @@ const Config = struct {
     measure: bool = false,
     level: f64 = 0.0,
     precision: u8 = 4,
+    format: OutputFormat = .tsv,
     betti_curve: ?ztopo.vectorize.Grid = null,
     stats: bool = false,
     image: ?ztopo.vectorize.ImageGrid = null,
@@ -104,6 +124,7 @@ const Config = struct {
 };
 
 const GridScale = enum { alpha, radius };
+const OutputFormat = enum { tsv, json };
 
 /// Comma-separated allow-lists; `null` keeps everything.
 const Selection = struct {
@@ -268,10 +289,25 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
             const r = parseFloat(a, nextValue(args, &i));
             if (r < 0.0) fail("--radius must not be negative", .{});
             config.radius = r;
+        } else if (eql(u8, a, "--format")) {
+            const v = nextValue(args, &i);
+            config.format = std.meta.stringToEnum(OutputFormat, v) orelse fail("invalid --format: {s}", .{v});
         } else if (eql(u8, a, "--precision")) {
             const v = nextValue(args, &i);
             config.precision = std.fmt.parseInt(u8, v, 10) catch fail("invalid --precision: {s}", .{v});
             if (config.precision > 17) fail("--precision must be at most 17", .{});
+        } else if (eql(u8, a, "--traj")) {
+            config.traj = nextValue(args, &i);
+        } else if (eql(u8, a, "--start")) {
+            const v = nextValue(args, &i);
+            config.start = std.fmt.parseInt(usize, v, 10) catch fail("invalid --start: {s}", .{v});
+        } else if (eql(u8, a, "--stop")) {
+            const v = nextValue(args, &i);
+            config.stop = std.fmt.parseInt(usize, v, 10) catch fail("invalid --stop: {s}", .{v});
+        } else if (eql(u8, a, "--stride")) {
+            const v = nextValue(args, &i);
+            config.stride = std.fmt.parseInt(usize, v, 10) catch fail("invalid --stride: {s}", .{v});
+            if (config.stride == 0) fail("--stride must be at least 1", .{});
         } else if (eql(u8, a, "--list")) {
             config.list = nextValue(args, &i);
         } else if (eql(u8, a, "--jobs")) {
@@ -296,6 +332,9 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
             if (d >= config.rips_dim) fail("--dim {d} needs --rips-dim {d}", .{ d, d + 1 });
         }
     }
+    if (config.traj == null and (config.start != 0 or config.stop != null or config.stride != 1))
+        fail("--start, --stop and --stride need --traj", .{});
+    if (config.traj != null and config.measure) fail("--measure does not apply to --traj", .{});
     if (config.persistent and config.laplacian == null) fail("--persistent needs --laplacian", .{});
     if (config.cycles and config.dim == 0) fail("--cycles needs --dim 1 or 2", .{});
     return .run;
@@ -373,6 +412,9 @@ const Loaded = struct {
     atoms: []ztopo.input.Atom,
     radii: []f64,
     unknown: usize,
+    /// Atom records in the file before any filter: the atom count a
+    /// trajectory of this topology must have.
+    records: usize,
 
     fn deinit(self: *Loaded, allocator: std.mem.Allocator) void {
         allocator.free(self.atoms);
@@ -421,7 +463,7 @@ fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8, options: zto
         if (!rad.known) unknown += 1;
         r.* = rad.radius;
     }
-    return .{ .atoms = structure.atoms, .radii = radii, .unknown = unknown };
+    return .{ .atoms = structure.atoms, .radii = radii, .unknown = unknown, .records = structure.records };
 }
 
 fn parseXyzr(allocator: std.mem.Allocator, bytes: []const u8) !Loaded {
@@ -453,12 +495,14 @@ fn parseXyzr(allocator: std.mem.Allocator, bytes: []const u8) !Loaded {
             .altloc = ' ',
             .is_hetatm = true,
             .serial = serial,
+            .index = serial - 1,
         });
         try radii.append(allocator, v[3]);
     }
     const atoms_owned = try atoms.toOwnedSlice(allocator);
     errdefer allocator.free(atoms_owned);
-    return .{ .atoms = atoms_owned, .radii = try radii.toOwnedSlice(allocator), .unknown = 0 };
+    const records = atoms_owned.len;
+    return .{ .atoms = atoms_owned, .radii = try radii.toOwnedSlice(allocator), .unknown = 0, .records = records };
 }
 
 /// Returns the number of voids written.
@@ -851,14 +895,30 @@ fn analyze(
         return report(log, "cannot read {s}: {s}", .{ path, @errorName(err) });
     defer loaded.deinit(allocator);
     try loaded.restrict(allocator, config.select, config.radius);
+    if (loaded.atoms.len == 0) return report(log, "{s}: no atoms selected", .{path});
+
+    const points = try allocator.alloc(ztopo.Vec3, loaded.atoms.len);
+    defer allocator.free(points);
+    for (loaded.atoms, points) |a, *p| p.* = a.pos;
+    return analyzePoints(allocator, path, loaded, points, config, w, log, summary);
+}
+
+/// Analyses the atoms of `loaded` placed at `points` (the positions stored
+/// in the atoms are not used, so a trajectory frame can supply its own).
+/// `path` names the input in messages.
+fn analyzePoints(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    loaded: Loaded,
+    points: []const ztopo.Vec3,
+    config: Config,
+    w: *std.Io.Writer,
+    log: *std.Io.Writer,
+    summary: bool,
+) !void {
     const atoms = loaded.atoms;
     const radii = loaded.radii;
     const unknown = loaded.unknown;
-    if (atoms.len == 0) return report(log, "{s}: no atoms selected", .{path});
-
-    const points = try allocator.alloc(ztopo.Vec3, atoms.len);
-    defer allocator.free(points);
-    for (atoms, points) |a, *p| p.* = a.pos;
 
     const homology_options: ztopo.persistence.Options = .{
         .keep_cycles = config.cycles,
@@ -984,6 +1044,22 @@ const Outcome = struct {
         allocator.free(self.out);
         allocator.free(self.log);
     }
+
+    /// Takes what the two writers hold. Running out of memory here counts
+    /// as a failure of the task.
+    fn take(out: *std.Io.Writer.Allocating, log: *std.Io.Writer.Allocating, failed_before: bool) Outcome {
+        var failed = failed_before;
+        const empty: []u8 = &.{};
+        const out_bytes = out.toOwnedSlice() catch blk: {
+            failed = true;
+            break :blk empty;
+        };
+        const log_bytes = log.toOwnedSlice() catch blk: {
+            failed = true;
+            break :blk empty;
+        };
+        return .{ .out = out_bytes, .log = log_bytes, .failed = failed };
+    }
 };
 
 /// `analyze` into memory, for one file of a batch. Never fails: whatever
@@ -998,30 +1074,214 @@ fn analyzeBuffered(allocator: std.mem.Allocator, io: std.Io, path: []const u8, c
         failed = true;
         if (err != error.Reported) log.writer.print("Error: {s}: {s}\n", .{ path, @errorName(err) }) catch {};
     };
-    const empty: []u8 = &.{};
-    const out_bytes = out.toOwnedSlice() catch blk: {
-        failed = true;
-        break :blk empty;
-    };
-    const log_bytes = log.toOwnedSlice() catch blk: {
-        failed = true;
-        break :blk empty;
-    };
-    return .{ .out = out_bytes, .log = log_bytes, .failed = failed };
+    return Outcome.take(&out, &log, failed);
 }
 
-/// Copies one file's table to `w` with the path as first column. The
-/// header (the first line of every table) is written once per batch.
-fn writePrefixed(w: *std.Io.Writer, path: []const u8, table: []const u8, header_written: *bool) !void {
+/// One frame of a trajectory, analysed into memory. Owns and frees `points`.
+fn analyzeFrame(allocator: std.mem.Allocator, loaded: *const Loaded, points: []ztopo.Vec3, frame: usize, config: Config) Outcome {
+    defer allocator.free(points);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var log: std.Io.Writer.Allocating = .init(allocator);
+    defer log.deinit();
+    var name_buffer: [32]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buffer, "frame {d}", .{frame}) catch unreachable;
+    var failed = false;
+    analyzePoints(allocator, name, loaded.*, points, config, &out.writer, &log.writer, false) catch |err| {
+        failed = true;
+        if (err != error.Reported) log.writer.print("Error: {s}: {s}\n", .{ name, @errorName(err) }) catch {};
+    };
+    return Outcome.take(&out, &log, failed);
+}
+
+/// The trajectory formats of `ztraj-io`, chosen by file extension.
+/// Coordinates come out in Angstrom whatever the format stores.
+const Trajectory = union(enum) {
+    xtc: traj_io.xtc.XtcReader,
+    trr: traj_io.trr.TrrReader,
+    dcd: traj_io.dcd.DcdReader,
+    nc: traj_io.nc.NcReader,
+
+    const Format = std.meta.Tag(Trajectory);
+
+    fn formatOf(path: []const u8) ?Format {
+        const extensions = [_]struct { []const u8, Format }{
+            .{ ".xtc", .xtc }, .{ ".trr", .trr }, .{ ".dcd", .dcd },
+            .{ ".nc", .nc },   .{ ".ncdf", .nc },
+        };
+        for (extensions) |e| {
+            if (std.ascii.endsWithIgnoreCase(path, e[0])) return e[1];
+        }
+        return null;
+    }
+
+    fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, format: Format) !Trajectory {
+        return switch (format) {
+            .xtc => .{ .xtc = try .open(io, allocator, path) },
+            .trr => .{ .trr = try .open(io, allocator, path) },
+            .dcd => .{ .dcd = try .open(io, allocator, path) },
+            .nc => .{ .nc = try .open(io, allocator, path) },
+        };
+    }
+
+    fn deinit(self: *Trajectory) void {
+        switch (self.*) {
+            inline else => |*reader| reader.deinit(),
+        }
+    }
+
+    fn nAtoms(self: *const Trajectory) usize {
+        return switch (self.*) {
+            inline else => |*reader| reader.nAtoms(),
+        };
+    }
+
+    /// The frame is valid until the next call.
+    fn next(self: *Trajectory) !?*const traj_io.types.Frame {
+        return switch (self.*) {
+            inline else => |*reader| try reader.next(),
+        };
+    }
+};
+
+const FrameTask = struct {
+    task: Task,
+    frame: usize,
+    time: f32,
+};
+
+/// A trajectory: the single input gives the atoms, `--traj` their positions.
+/// Frames are read in order, `jobs` of them are analysed at a time and the
+/// tables are written in frame order. Returns the number of frames that
+/// failed.
+fn runTrajectory(init: std.process.Init, config: Config) !usize {
+    const allocator = init.gpa;
+    const io = init.io;
+    const path = config.paths.items[0];
+    const traj_path = config.traj.?;
+
+    var loaded = load(allocator, io, path, config.input) catch |err|
+        fail("cannot read {s}: {s}", .{ path, @errorName(err) });
+    defer loaded.deinit(allocator);
+    try loaded.restrict(allocator, config.select, config.radius);
+    if (loaded.atoms.len == 0) fail("{s}: no atoms selected", .{path});
+
+    const format = Trajectory.formatOf(traj_path) orelse
+        fail("{s}: unknown trajectory format (expected .xtc, .trr, .dcd or .nc)", .{traj_path});
+    var trajectory = Trajectory.open(io, allocator, traj_path, format) catch |err|
+        fail("cannot read {s}: {s}", .{ traj_path, @errorName(err) });
+    defer trajectory.deinit();
+    if (trajectory.nAtoms() != loaded.records) fail(
+        "{s} has {d} atoms but {s} has {d} atom records; the structure must list every atom of the trajectory (filters such as --hydrogens only choose what is analysed)",
+        .{ traj_path, trajectory.nAtoms(), path, loaded.records },
+    );
+
+    var buffer: [64 * 1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+    const w = &stdout.interface;
+
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const jobs = @max(1, config.jobs orelse cpus);
+    // A ring of the frames in flight, oldest at `head`.
+    const ring = try allocator.alloc(FrameTask, jobs);
+    defer allocator.free(ring);
+    var head: usize = 0;
+    var in_flight: usize = 0;
+    // On an early exit (a closed pipe) the tasks in flight still own memory.
+    defer for (0..in_flight) |k| ring[(head + k) % jobs].task.await(io).deinit(allocator);
+
+    var analysed: usize = 0;
+    var failed: usize = 0;
+    var header_written = false;
+    var index: usize = 0;
+    var at_end = false;
+    while (!at_end or in_flight > 0) {
+        if (at_end or in_flight == jobs) {
+            var oldest = ring[head];
+            const outcome = oldest.task.await(io);
+            head = (head + 1) % jobs;
+            in_flight -= 1;
+            defer outcome.deinit(allocator);
+            analysed += 1;
+            std.debug.print("{s}", .{outcome.log});
+            if (outcome.failed) {
+                failed += 1;
+                continue;
+            }
+            const lead: table_json.Lead = .{ .frame = .{ .index = oldest.frame, .time = oldest.time } };
+            emit(w, config, lead, outcome.out, &header_written) catch outputFailed(&stdout);
+            continue;
+        }
+        if (config.stop) |stop| {
+            if (index >= stop) {
+                at_end = true;
+                continue;
+            }
+        }
+        const frame = (trajectory.next() catch |err| {
+            // Frames already read are still reported.
+            std.debug.print("Error: {s}: frame {d}: {s}\n", .{ traj_path, index, @errorName(err) });
+            failed += 1;
+            at_end = true;
+            continue;
+        }) orelse {
+            at_end = true;
+            continue;
+        };
+        defer index += 1;
+        if (index < config.start or (index - config.start) % config.stride != 0) continue;
+
+        const points = try allocator.alloc(ztopo.Vec3, loaded.atoms.len);
+        for (loaded.atoms, points) |a, *p| p.* = .{ frame.x[a.index], frame.y[a.index], frame.z[a.index] };
+        ring[(head + in_flight) % jobs] = .{
+            .task = spawnFrame(allocator, io, &loaded, points, index, config),
+            .frame = index,
+            .time = frame.time,
+        };
+        in_flight += 1;
+    }
+    w.flush() catch outputFailed(&stdout);
+    if (analysed == 0 and failed == 0) fail("{s}: no frames selected", .{traj_path});
+    if (!config.quiet) std.debug.print("frames: {d} ({d} failed)\n", .{ analysed, failed });
+    return failed;
+}
+
+fn spawnFrame(allocator: std.mem.Allocator, io: std.Io, loaded: *const Loaded, points: []ztopo.Vec3, frame: usize, config: Config) Task {
+    // `points` is copied before either call, so only one of them frees it.
+    return io.concurrent(analyzeFrame, .{ allocator, loaded, points, frame, config }) catch
+        .{ .any_future = null, .result = analyzeFrame(allocator, loaded, points, frame, config) };
+}
+
+/// Copies one table to `w` with `prefix` in front of every row (the file of
+/// a batch, the frame of a trajectory). The header (the first line of every
+/// table) is written once per run, behind `prefix_header`.
+fn writePrefixed(w: *std.Io.Writer, prefix_header: []const u8, prefix: []const u8, table: []const u8, header_written: *bool) !void {
     var lines = std.mem.splitScalar(u8, table, '\n');
     const header = lines.first();
     if (!header_written.* and header.len > 0) {
-        try w.print("file\t{s}\n", .{header});
+        try w.print("{s}\t{s}\n", .{ prefix_header, header });
         header_written.* = true;
     }
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        try w.print("{s}\t{s}\n", .{ path, line });
+        try w.print("{s}\t{s}\n", .{ prefix, line });
+    }
+}
+
+/// Writes one finished table in the chosen format: a JSON record, or the
+/// TSV rows with what they belong to in front.
+fn emit(w: *std.Io.Writer, config: Config, lead: table_json.Lead, table: []const u8, header_written: *bool) !void {
+    if (config.format == .json) {
+        return table_json.writeRecord(w, lead, if (config.rips != null) "rips" else "alpha", table);
+    }
+    switch (lead) {
+        .none => try w.writeAll(table),
+        .file => |path| try writePrefixed(w, "file", path, table, header_written),
+        .frame => |f| {
+            var buffer: [64]u8 = undefined;
+            const prefix = std.fmt.bufPrint(&buffer, "{d}\t{d}", .{ f.index, f.time }) catch unreachable;
+            try writePrefixed(w, "frame\ttime", prefix, table, header_written);
+        },
     }
 }
 
@@ -1082,7 +1342,7 @@ fn runBatch(init: std.process.Init, config: Config) !usize {
             failed += 1;
             continue;
         }
-        writePrefixed(w, paths[done - 1], outcome.out, &header_written) catch outputFailed(&stdout);
+        emit(w, config, .{ .file = paths[done - 1] }, outcome.out, &header_written) catch outputFailed(&stdout);
     }
     w.flush() catch outputFailed(&stdout);
     if (!config.quiet) std.debug.print("files: {d} ({d} failed)\n", .{ paths.len, failed });
@@ -1096,13 +1356,23 @@ fn runSingle(init: std.process.Init, config: Config) !void {
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     var log: std.Io.Writer.Allocating = .init(allocator);
     defer log.deinit();
-    const result = analyze(allocator, init.io, config.paths.items[0], config, &stdout.interface, &log.writer, !config.quiet);
+    const path = config.paths.items[0];
+    // JSON needs the whole table before the record can be written.
+    var table: std.Io.Writer.Allocating = .init(allocator);
+    defer table.deinit();
+    const w = if (config.format == .json) &table.writer else &stdout.interface;
+    const result = analyze(allocator, init.io, path, config, w, &log.writer, !config.quiet);
     std.debug.print("{s}", .{log.written()});
     result catch |err| switch (err) {
         error.Reported => std.process.exit(2),
         error.WriteFailed => outputFailed(&stdout),
         else => |e| return e,
     };
+    if (config.format == .json) {
+        var header_written = false;
+        emit(&stdout.interface, config, .{ .file = path }, table.written(), &header_written) catch outputFailed(&stdout);
+        stdout.interface.flush() catch outputFailed(&stdout);
+    }
 }
 
 /// Appends the non-empty lines of `list_path` to the inputs.
@@ -1134,7 +1404,10 @@ pub fn main(init: std.process.Init) !void {
         if (config.distance) |reference| config.reference = try referencePairs(arena, init.io, reference, config);
     }
     switch (action) {
-        .run => if (config.paths.items.len == 1) {
+        .run => if (config.traj != null) {
+            if (config.paths.items.len != 1) fail("--traj takes a single input structure", .{});
+            if (try runTrajectory(init, config) > 0) std.process.exit(1);
+        } else if (config.paths.items.len == 1) {
             try runSingle(init, config);
         } else {
             if (config.measure) fail("--measure takes a single input", .{});
@@ -1153,13 +1426,37 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+test {
+    _ = table_json;
+}
+
+test "Trajectory.formatOf: by extension" {
+    try std.testing.expectEqual(Trajectory.Format.xtc, Trajectory.formatOf("run/md.XTC").?);
+    try std.testing.expectEqual(Trajectory.Format.nc, Trajectory.formatOf("md.ncdf").?);
+    try std.testing.expectEqual(Trajectory.Format.dcd, Trajectory.formatOf("md.dcd").?);
+    try std.testing.expect(Trajectory.formatOf("md.pdb") == null);
+}
+
+test "parseArgs: trajectory and format options" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var config: Config = .{};
+    const args = [_][]const u8{ "ztopo", "top.pdb", "--traj", "md.xtc", "--start", "10", "--stop", "100", "--stride", "5", "--format", "json" };
+    try std.testing.expectEqual(Action.run, parseArgs(arena.allocator(), &args, &config));
+    try std.testing.expectEqualStrings("md.xtc", config.traj.?);
+    try std.testing.expectEqual(@as(usize, 10), config.start);
+    try std.testing.expectEqual(@as(?usize, 100), config.stop);
+    try std.testing.expectEqual(@as(usize, 5), config.stride);
+    try std.testing.expectEqual(OutputFormat.json, config.format);
+}
+
 test "writePrefixed: one header per batch, path on every row" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var header_written = false;
-    try writePrefixed(&out.writer, "a.pdb", "dim\tcount\n0\t3\n1\t2\n", &header_written);
-    try writePrefixed(&out.writer, "b.pdb", "dim\tcount\n", &header_written);
-    try writePrefixed(&out.writer, "c.pdb", "dim\tcount\n2\t1\n", &header_written);
+    try writePrefixed(&out.writer, "file", "a.pdb", "dim\tcount\n0\t3\n1\t2\n", &header_written);
+    try writePrefixed(&out.writer, "file", "b.pdb", "dim\tcount\n", &header_written);
+    try writePrefixed(&out.writer, "file", "c.pdb", "dim\tcount\n2\t1\n", &header_written);
     try std.testing.expectEqualStrings(
         "file\tdim\tcount\na.pdb\t0\t3\na.pdb\t1\t2\nc.pdb\t2\t1\n",
         out.written(),

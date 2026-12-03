@@ -116,6 +116,28 @@ reported on stderr and skipped, and the exit status is then 1:
 ztopo --atoms CA --radius 0 --stats models/*.pdb > stats.tsv
 ```
 
+With `--traj` the input structure is the topology of a trajectory (XTC, TRR,
+DCD or Amber NetCDF, read with [ztraj](https://github.com/N283T/ztraj)) and
+every frame is analysed, `--jobs` frames at a time. Rows start with the
+0-based `frame` and its `time` in ps; `--start`, `--stop` and `--stride`
+choose the frames. The structure must list every atom of the trajectory in the
+same order, and the usual filters then choose what is analysed:
+
+```bash
+ztopo top.pdb --traj md.xtc --stride 10 --atoms CA --radius 0 --stats > stats.tsv
+ztopo top.pdb --traj md.xtc --distance top.pdb      # drift from the start
+```
+
+`--format json` writes one JSON object per line for every input or frame
+instead of the table, with the rows under `rows`:
+
+```json
+{"file":"1abc.pdb","filtration":"alpha","rows":[{"dim":0,"birth":-2.8900,"death":"inf", ...}]}
+```
+
+The members of a row are the columns of the table. Atom and residue lists are
+arrays, a missing value is `null` and infinity is the string `"inf"`.
+
 Any number of atoms works. Atoms that all lie exactly in a plane or on a line
 are analysed as the alpha complex of that plane or line (no tetrahedra), which
 is what the 3D complex degenerates to.
@@ -138,6 +160,7 @@ Done:
 - Hodge and persistent Laplacian spectra (dense solver)
 - Atom selection by name, element and chain; summary statistics and Betti
   curves of the diagram
+- Trajectory input (XTC, TRR, DCD, NetCDF) and JSON output in the CLI
 
 Planned:
 
@@ -155,7 +178,8 @@ uv run --with gudhi --with numpy scripts/compare_gudhi.py random:500:1 structure
 
 ## Build
 
-Requires Zig 0.17.
+Requires Zig 0.17.1. The CLI fetches `ztraj` for its trajectory readers; the
+`ztopo` library module itself has no dependencies.
 
 ```bash
 zig build              # build zig-out/bin/ztopo

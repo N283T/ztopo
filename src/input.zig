@@ -36,6 +36,10 @@ pub const Atom = struct {
     altloc: u8,
     is_hetatm: bool,
     serial: u32,
+    /// 0-based ordinal of the atom record within its model, counted before
+    /// any filter. Set by `Collector`; it is the atom's index in a
+    /// trajectory written for the same topology.
+    index: u32 = 0,
 };
 
 /// Which alternates (atoms with a non-blank altloc ID) survive. Atoms without
@@ -66,6 +70,8 @@ pub const Options = struct {
 
 pub const Structure = struct {
     atoms: []Atom,
+    /// Atom records of the selected model, before filtering.
+    records: usize = 0,
 
     pub fn deinit(self: *Structure, allocator: Allocator) void {
         allocator.free(self.atoms);
@@ -283,6 +289,7 @@ pub const Collector = struct {
 
     /// `resname` is the untruncated residue name of `atom`.
     pub fn add(self: *Collector, atom: Atom, resname: []const u8, occupancy: f64) ParseError!void {
+        const index: u32 = @intCast(self.seen);
         self.seen += 1;
         self.model_found = true;
         for (atom.pos) |v| {
@@ -291,7 +298,9 @@ pub const Collector = struct {
         if (!self.options.include_hydrogens and radii.isHydrogen(atom.element)) return;
         if (!self.options.include_hetatm and atom.is_hetatm) return;
         if (!self.options.include_water and isWater(resname)) return;
-        try self.atoms.append(self.allocator, atom);
+        var kept = atom;
+        kept.index = index;
+        try self.atoms.append(self.allocator, kept);
         try self.occupancy.append(self.allocator, @floatCast(occupancy));
     }
 
@@ -302,7 +311,7 @@ pub const Collector = struct {
         }
         if (self.options.altloc != .all) try self.resolveAltlocs();
         if (self.atoms.items.len == 0) return error.NoAtoms;
-        return .{ .atoms = try self.atoms.toOwnedSlice(self.allocator) };
+        return .{ .atoms = try self.atoms.toOwnedSlice(self.allocator), .records = self.seen };
     }
 
     const ResidueKey = struct { chain: [4]u8, resseq: i32, icode: u8 };
@@ -401,6 +410,22 @@ test {
     _ = pdb;
     _ = cif;
     _ = radii;
+}
+
+test "atoms keep their record index through the filters" {
+    const pdb_text =
+        "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N\n" ++
+        "ATOM      2  H   ALA A   1       1.000   0.000   0.000  1.00  0.00           H\n" ++
+        "ATOM      3  CA  ALA A   1       2.000   0.000   0.000  1.00  0.00           C\n" ++
+        "HETATM    4  O   HOH A   2       3.000   0.000   0.000  1.00  0.00           O\n" ++
+        "ATOM      5  C   ALA A   1       4.000   0.000   0.000  1.00  0.00           C\n";
+    var structure = try parse(std.testing.allocator, pdb_text, .pdb, .{});
+    defer structure.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 5), structure.records);
+    try std.testing.expectEqual(@as(usize, 3), structure.atoms.len);
+    for ([_]u32{ 0, 2, 4 }, structure.atoms) |index, atom| {
+        try std.testing.expectEqual(index, atom.index);
+    }
 }
 
 test "detectFormat: by extension" {
