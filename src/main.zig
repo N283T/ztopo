@@ -35,8 +35,12 @@ const usage_text =
     \\  --stats                 Report per-dimension summary statistics of the
     \\                          pairs (count, total, max and mean persistence,
     \\                          mean birth and death, entropy) instead of pairs
-    \\  --grid-scale <alpha|radius>  Unit of LO and HI: alpha (A^2) or the signed
-    \\                          radius sqrt(|alpha|) in A [alpha]
+    \\  --image <BLO:BHI:PMAX:N>  Report persistence images instead of pairs: N x N
+    \\                          samples over births BLO..BHI and persistence
+    \\                          0..PMAX, one row per dimension
+    \\  --sigma <S>             Width of the Gaussians of --image [1]
+    \\  --grid-scale <alpha|radius>  Unit of the grids and --sigma: alpha (A^2) or
+    \\                          the signed radius sqrt(|alpha|) in A [alpha]
     \\  --atoms <NAMES>         Keep only atoms with these names, e.g. CA or N,CA,C
     \\  --elements <SYMBOLS>    Keep only these elements, e.g. C,N
     \\  --chains <IDS>          Keep only these chains
@@ -72,6 +76,8 @@ const Config = struct {
     precision: u8 = 4,
     betti_curve: ?ztopo.vectorize.Grid = null,
     stats: bool = false,
+    image: ?ztopo.vectorize.ImageGrid = null,
+    sigma: f64 = 1.0,
     cycles: bool = false,
     laplacian: ?ztopo.vectorize.Grid = null,
     persistent: bool = false,
@@ -120,6 +126,24 @@ fn parseGrid(text: []const u8) ?ztopo.vectorize.Grid {
     if (it.next() != null) return null;
     if (!std.math.isFinite(lo) or !std.math.isFinite(hi) or hi < lo or n == 0) return null;
     return .{ .lo = lo, .hi = hi, .n = n };
+}
+
+/// `BLO:BHI:PMAX:N` with BHI >= BLO, PMAX >= 0 and N >= 1. The width of
+/// the Gaussians is filled in later.
+fn parseImage(text: []const u8) ?ztopo.vectorize.ImageGrid {
+    const last = std.mem.lastIndexOfScalar(u8, text, ':') orelse return null;
+    const mid = std.mem.lastIndexOfScalar(u8, text[0..last], ':') orelse return null;
+    const births = parseGrid3(text[0..mid], text[last + 1 ..]) orelse return null;
+    const pmax = std.fmt.parseFloat(f64, text[mid + 1 .. last]) catch return null;
+    if (!std.math.isFinite(pmax) or pmax < 0.0) return null;
+    return .{ .birth = births, .persistence = .{ .lo = 0.0, .hi = pmax, .n = births.n }, .sigma = 1.0 };
+}
+
+/// `range` is `LO:HI`, `count` is `N`.
+fn parseGrid3(range: []const u8, count: []const u8) ?ztopo.vectorize.Grid {
+    var buffer: [128]u8 = undefined;
+    const joined = std.fmt.bufPrint(&buffer, "{s}:{s}", .{ range, count }) catch return null;
+    return parseGrid(joined);
 }
 
 fn fail(comptime format: []const u8, args: anytype) noreturn {
@@ -197,6 +221,12 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
             config.laplacian = parseGrid(v) orelse fail("invalid --laplacian, expected LO:HI:N: {s}", .{v});
         } else if (eql(u8, a, "--persistent")) {
             config.persistent = true;
+        } else if (eql(u8, a, "--image")) {
+            const v = nextValue(args, &i);
+            config.image = parseImage(v) orelse fail("invalid --image, expected BLO:BHI:PMAX:N: {s}", .{v});
+        } else if (eql(u8, a, "--sigma")) {
+            config.sigma = parseFloat(a, nextValue(args, &i));
+            if (!(config.sigma > 0.0)) fail("--sigma must be positive", .{});
         } else if (eql(u8, a, "--stats")) {
             config.stats = true;
         } else if (eql(u8, a, "--grid-scale")) {
@@ -230,8 +260,9 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
             config.paths.append(arena, a) catch fail("out of memory", .{});
         }
     }
-    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles) + @intFromBool(config.laplacian != null);
-    if (modes > 1) fail("--voids, --cycles, --betti-curve, --laplacian and --stats are exclusive", .{});
+    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles) + @intFromBool(config.laplacian != null) + @intFromBool(config.image != null);
+    if (modes > 1) fail("--voids, --cycles, --betti-curve, --image, --laplacian and --stats are exclusive", .{});
+    if (config.image) |*image| image.sigma = config.sigma;
     if (config.persistent and config.laplacian == null) fail("--persistent needs --laplacian", .{});
     if (config.cycles and config.dim == 0) fail("--cycles needs --dim 1 or 2", .{});
     return .run;
@@ -420,6 +451,49 @@ fn writeBettiCurve(
         try w.writeByte('\t');
         try w.printFloat(radius, prec);
         try w.print("\t{d}\t{d}\t{d}\n", .{ b[0], b[1], b[2] });
+    }
+}
+
+/// One row per homology dimension: the image row by row, the persistence
+/// sample `j` outermost (`p<j>_b<i>`).
+fn writeImage(
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    pairs: []const ztopo.persistence.Pair,
+    grid: ztopo.vectorize.ImageGrid,
+    config: Config,
+) !void {
+    // Pairs are filtered in alpha units, then moved to the unit of the grid.
+    var kept: std.ArrayList(ztopo.persistence.Pair) = .empty;
+    defer kept.deinit(allocator);
+    for (pairs) |p| {
+        if (p.isEssential() or !(p.death - p.birth > config.min_persistence)) continue;
+        var q = p;
+        if (config.grid_scale == .radius) {
+            q.birth = radiusScale(p.birth);
+            q.death = radiusScale(p.death);
+        }
+        try kept.append(allocator, q);
+    }
+    const images = try ztopo.vectorize.persistenceImage(allocator, kept.items, grid);
+    defer for (images) |image| allocator.free(image);
+
+    try w.writeAll("dim");
+    for (0..grid.persistence.n) |j| {
+        for (0..grid.birth.n) |i| try w.print("\tp{d}_b{d}", .{ j, i });
+    }
+    try w.writeByte('\n');
+    const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+    for (images, 0..) |image, dim| {
+        if (config.dim) |d| {
+            if (dim != d) continue;
+        }
+        try w.print("{d}", .{dim});
+        for (image) |v| {
+            try w.writeByte('\t');
+            try w.printFloat(v, prec);
+        }
+        try w.writeByte('\n');
     }
 }
 
@@ -657,6 +731,8 @@ fn analyze(
         try writeBettiCurve(allocator, w, analysis.homology.pairs, grid, config);
     } else if (config.stats) {
         try writeStats(w, analysis.homology.pairs, config);
+    } else if (config.image) |grid| {
+        try writeImage(allocator, w, analysis.homology.pairs, grid, config);
     } else if (config.laplacian) |grid| {
         try writeLaplacian(allocator, w, log, path, analysis.filtration.simplices, grid, config);
     } else if (config.cycles) {
@@ -708,7 +784,7 @@ fn analyze(
             try log.print("voids reported: {d}\n", .{n_voids});
         } else if (config.betti_curve) |grid| {
             try log.print("levels reported: {d}\n", .{grid.n});
-        } else if (config.stats or config.laplacian != null) {
+        } else if (config.stats or config.laplacian != null or config.image != null) {
             // The table is the report.
         } else {
             try log.print("pairs reported: H0={d} H1={d} H2={d}\n", .{ reported[0], reported[1], reported[2] });
@@ -1019,4 +1095,18 @@ test "gridAlpha: radius grids are signed squares" {
     try std.testing.expectEqual(@as(f64, -4.0), gridAlpha(grid, 0, .radius));
     try std.testing.expectEqual(@as(f64, 4.0), gridAlpha(grid, 2, .radius));
     try std.testing.expectEqual(@as(f64, 2.0), gridAlpha(grid, 2, .alpha));
+}
+
+test "parseImage" {
+    const g = parseImage("-4:20:15.5:32").?;
+    try std.testing.expectEqual(@as(f64, -4.0), g.birth.lo);
+    try std.testing.expectEqual(@as(f64, 20.0), g.birth.hi);
+    try std.testing.expectEqual(@as(u32, 32), g.birth.n);
+    try std.testing.expectEqual(@as(f64, 0.0), g.persistence.lo);
+    try std.testing.expectEqual(@as(f64, 15.5), g.persistence.hi);
+    try std.testing.expectEqual(@as(u32, 32), g.persistence.n);
+    try std.testing.expect(parseImage("0:1:8") == null);
+    try std.testing.expect(parseImage("0:1:-2:8") == null);
+    try std.testing.expect(parseImage("1:0:2:8") == null);
+    try std.testing.expect(parseImage("0:1:2:0") == null);
 }

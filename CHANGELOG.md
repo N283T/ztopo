@@ -38,6 +38,8 @@
   persistent Laplacians on a grid of levels.
 - Several input files in one run, analysed in parallel (`--jobs`) and written
   in input order with a `file` column; `--list` reads paths from a file.
+- `--image` and `--sigma`: persistence images per dimension
+  (`vectorize.persistenceImage`), matching GUDHI's `PersistenceImage`.
 
 ### Changed
 

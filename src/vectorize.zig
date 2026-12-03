@@ -126,6 +126,66 @@ pub fn stats(pairs: []const Pair, min_persistence: f64) [dims]Stats {
     return s;
 }
 
+/// Sampling of the (birth, persistence) plane for `persistenceImage`.
+pub const ImageGrid = struct {
+    /// Samples along the birth axis.
+    birth: Grid,
+    /// Samples along the persistence axis.
+    persistence: Grid,
+    /// Standard deviation of the Gaussian placed on every pair.
+    sigma: f64,
+
+    pub fn pixels(self: ImageGrid) usize {
+        return @as(usize, self.birth.n) * self.persistence.n;
+    }
+};
+
+/// Persistence images (Adams et al. 2017) of the finite pairs, one per
+/// dimension: every pair becomes a Gaussian centred on its (birth,
+/// persistence) point, weighted by its persistence, and the sum is sampled
+/// at the grid points. `out[d][j * grid.birth.n + i]` is the value at birth
+/// sample `i` and persistence sample `j`. Sampling at points instead of
+/// integrating over pixels follows GUDHI's `PersistenceImage`, whose output
+/// this reproduces with `weight = persistence`. Caller frees each image.
+pub fn persistenceImage(allocator: Allocator, pairs: []const Pair, grid: ImageGrid) Allocator.Error![dims][]f64 {
+    std.debug.assert(grid.sigma > 0.0);
+    var out: [dims][]f64 = undefined;
+    var allocated: usize = 0;
+    errdefer for (out[0..allocated]) |image| allocator.free(image);
+    while (allocated < dims) : (allocated += 1) {
+        out[allocated] = try allocator.alloc(f64, grid.pixels());
+        @memset(out[allocated], 0.0);
+    }
+
+    const nb: usize = grid.birth.n;
+    const np: usize = grid.persistence.n;
+    // The Gaussian is separable, so each pair costs nb + np exponentials.
+    const gb = try allocator.alloc(f64, nb + np);
+    defer allocator.free(gb);
+    const gp = gb[nb..];
+    const inv = 1.0 / (2.0 * grid.sigma * grid.sigma);
+    const norm = inv / std.math.pi;
+    for (pairs) |p| {
+        if (p.dim >= dims or p.isEssential()) continue;
+        const life = p.death - p.birth;
+        if (!(life > 0.0)) continue;
+        for (gb[0..nb], 0..) |*g, i| {
+            const d = grid.birth.at(i) - p.birth;
+            g.* = @exp(-d * d * inv);
+        }
+        for (gp, 0..) |*g, j| {
+            const d = grid.persistence.at(j) - life;
+            g.* = @exp(-d * d * inv) * life * norm;
+        }
+        const image = out[p.dim];
+        for (gp, 0..) |y, j| {
+            if (y == 0.0) continue;
+            for (image[j * nb ..][0..nb], gb[0..nb]) |*v, x| v.* += x * y;
+        }
+    }
+    return out;
+}
+
 // ===== Tests =====
 
 const testing = std.testing;
@@ -203,4 +263,42 @@ test "stats: totals, means and entropy" {
     // Persistence 1 and 3: -(1/4 ln 1/4 + 3/4 ln 3/4).
     try testing.expectApproxEqAbs(@as(f64, 0.5623351446188083), s[1].entropy, 1e-12);
     try testing.expectEqual(@as(f64, 0.0), s[2].entropy);
+}
+
+test "persistenceImage: one pair is a weighted Gaussian" {
+    const pairs = [_]Pair{ pair(1, 1.0, 3.0), pair(1, 0.0, std.math.inf(f64)), pair(2, 0.5, 0.5) };
+    const grid: ImageGrid = .{
+        .birth = .{ .lo = 0.0, .hi = 2.0, .n = 3 },
+        .persistence = .{ .lo = 0.0, .hi = 4.0, .n = 5 },
+        .sigma = 0.5,
+    };
+    const images = try persistenceImage(testing.allocator, &pairs, grid);
+    defer for (images) |image| testing.allocator.free(image);
+    // Peak at birth 1 (i = 1), persistence 2 (j = 2): weight / (2 pi sigma^2).
+    const peak = 2.0 / (2.0 * std.math.pi * 0.25);
+    try testing.expectApproxEqAbs(peak, images[1][2 * 3 + 1], 1e-12);
+    // One sample away on each axis: exp(-1 / (2 sigma^2)) per axis.
+    try testing.expectApproxEqAbs(peak * @exp(-2.0), images[1][2 * 3 + 0], 1e-12);
+    try testing.expectApproxEqAbs(peak * @exp(-4.0), images[1][3 * 3 + 2], 1e-12);
+    // Essential and zero-persistence pairs contribute nothing.
+    for (images[0]) |v| try testing.expectEqual(@as(f64, 0.0), v);
+    for (images[2]) |v| try testing.expectEqual(@as(f64, 0.0), v);
+}
+
+test "persistenceImage: pairs add up" {
+    const a = [_]Pair{pair(0, 0.0, 1.0)};
+    const b = [_]Pair{pair(0, 2.0, 2.5)};
+    const both = a ++ b;
+    const grid: ImageGrid = .{
+        .birth = .{ .lo = -1.0, .hi = 3.0, .n = 9 },
+        .persistence = .{ .lo = 0.0, .hi = 2.0, .n = 4 },
+        .sigma = 0.7,
+    };
+    const ia = try persistenceImage(testing.allocator, &a, grid);
+    defer for (ia) |image| testing.allocator.free(image);
+    const ib = try persistenceImage(testing.allocator, &b, grid);
+    defer for (ib) |image| testing.allocator.free(image);
+    const iab = try persistenceImage(testing.allocator, &both, grid);
+    defer for (iab) |image| testing.allocator.free(image);
+    for (iab[0], ia[0], ib[0]) |s, x, y| try testing.expectApproxEqAbs(x + y, s, 1e-15);
 }

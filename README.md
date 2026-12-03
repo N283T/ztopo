@@ -62,6 +62,12 @@ the pairs: per-dimension count, total, maximum and mean persistence, mean
 birth and death and persistence entropy; or the Betti numbers on a grid of
 levels (`--grid-scale radius` to give the grid in Angstrom).
 
+`--image BLO:BHI:PMAX:N` writes persistence images: for each dimension the
+finite pairs become Gaussians of width `--sigma` on the (birth, persistence)
+plane, weighted by their persistence and sampled on an N x N grid over births
+`BLO..BHI` and persistence `0..PMAX`. The values are those of GUDHI's
+`PersistenceImage` with `weight = persistence` (`scripts/compare_image.py`).
+
 `--atoms`, `--elements` and `--chains` restrict the atoms, and `--radius`
 replaces the van der Waals radii. The unweighted alpha complex of the C-alpha
 trace, as used by many point-cloud methods, is:
