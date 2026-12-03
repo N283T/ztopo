@@ -38,6 +38,8 @@
   persistent Laplacians on a grid of levels.
 - Several input files in one run, analysed in parallel (`--jobs`) and written
   in input order with a `file` column; `--list` reads paths from a file.
+- `laplacian.sparseSummary` and a sparse fallback in `--laplacian`: Hodge
+  Laplacians above the dense limit report everything but `min` and `median`.
 - `--image` and `--sigma`: persistence images per dimension
   (`vectorize.persistenceImage`), matching GUDHI's `PersistenceImage`.
 

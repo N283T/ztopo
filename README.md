@@ -46,8 +46,12 @@ ztopo --cycles --dim 1 --min-persistence 6 structure.cif.gz
 and L2 of the complex at each level: the number of zero eigenvalues (the Betti
 number) and the minimum, maximum, mean, standard deviation, median and sum of
 squares of the others. `--persistent` gives the persistent Laplacians between
-consecutive levels instead. The solver is dense, so this is for complexes of
-up to a few thousand simplices per dimension, such as a C-alpha trace:
+consecutive levels instead. Up to 4000 simplices per dimension (a C-alpha
+trace) the whole spectrum is computed with a dense solver. Larger Hodge
+Laplacians are handled sparsely: the zero count comes from the Betti number,
+the mean, standard deviation and sum of squares are exact, the maximum comes
+from Lanczos iteration, and `min` and `median` are written as `-`. Persistent
+Laplacians are dense only.
 
 ```bash
 ztopo --atoms CA --radius 0 --laplacian 2:8:4 --grid-scale radius structure.cif.gz
@@ -109,7 +113,7 @@ Done:
 
 Planned:
 
-- Sparse eigenvalue solver so that Laplacian spectra scale to all atoms
+- Smallest non-zero eigenvalue and persistent Laplacians for large complexes
 - Symbolic perturbation instead of the numeric tie-breaker
 
 ## Validation

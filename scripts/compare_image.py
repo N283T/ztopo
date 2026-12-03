@@ -1,6 +1,6 @@
 """Compare `ztopo --image` with GUDHI's PersistenceImage on the same pairs.
 
-usage: uv run --with gudhi --with numpy --with scikit-learn \\
+usage: uv run --with gudhi --with numpy --with scikit-learn \
            scripts/compare_image.py zig-out/bin/ztopo structure.pdb
 """
 import subprocess, sys

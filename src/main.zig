@@ -28,8 +28,8 @@ const usage_text =
     \\  --betti-curve <LO:HI:N> Report Betti numbers at N levels from LO to HI
     \\                          instead of pairs
     \\  --laplacian <LO:HI:N>   Report the spectrum summary of the Hodge Laplacians
-    \\                          L0, L1, L2 of the complex at N levels (dense
-    \\                          solver: for small complexes such as --atoms CA)
+    \\                          L0, L1, L2 of the complex at N levels; above
+    \\                          4000 simplices min and median are left out
     \\  --persistent            With --laplacian: persistent Laplacians between
     \\                          consecutive levels instead
     \\  --stats                 Report per-dimension summary statistics of the
@@ -623,6 +623,7 @@ fn writeLaplacian(
     log: *std.Io.Writer,
     path: []const u8,
     simplices: []const ztopo.persistence.Simplex,
+    pairs: []const ztopo.persistence.Pair,
     grid: ztopo.vectorize.Grid,
     config: Config,
 ) !void {
@@ -638,26 +639,43 @@ fn writeLaplacian(
             if (config.dim) |d| {
                 if (k != d) continue;
             }
-            var spec = (if (config.persistent)
-                lap.persistentSpectrum(allocator, simplices, @intCast(k), a, b)
-            else
-                lap.spectrum(allocator, simplices, @intCast(k), a)) catch |err| switch (err) {
-                error.TooLarge => return report(
-                    log,
-                    "{s}: the Laplacian of dimension {d} at alpha={d} is too large for the dense solver (limit {d} simplices); select fewer atoms (e.g. --atoms CA), lower the level or use --dim",
-                    .{ path, k, b, lap.max_dimension },
-                ),
-                else => |e| return e,
+            // Above the dense solver's limit a Hodge Laplacian still gets
+            // the part of the summary that sparse methods give; a
+            // persistent Laplacian is a dense Schur complement and does not.
+            var size: usize = 0;
+            const s: lap.Summary = dense: {
+                var spec = (if (config.persistent)
+                    lap.persistentSpectrum(allocator, simplices, @intCast(k), a, b)
+                else
+                    lap.spectrum(allocator, simplices, @intCast(k), a)) catch |err| switch (err) {
+                    error.TooLarge => {
+                        if (config.persistent) return report(
+                            log,
+                            "{s}: the persistent Laplacian of dimension {d} at alpha={d} is too large for the dense solver (limit {d} simplices); select fewer atoms (e.g. --atoms CA), lower the level or use --dim",
+                            .{ path, k, b, lap.max_dimension },
+                        );
+                        const zeros = ztopo.persistence.betti(pairs, a)[k];
+                        const sparse = lap.sparseSummary(allocator, simplices, @intCast(k), a, zeros) catch |e| switch (e) {
+                            error.NoConvergence => return report(log, "{s}: the largest eigenvalue of L{d} at alpha={d} did not converge", .{ path, k, a }),
+                            else => return e,
+                        };
+                        size = sparse.zeros + sparse.nonzero;
+                        break :dense sparse;
+                    },
+                    else => |e| return e,
+                };
+                defer spec.deinit(allocator);
+                size = spec.values.len;
+                break :dense lap.summarize(spec.values, lap.default_zero_tol);
             };
-            defer spec.deinit(allocator);
-            const s = lap.summarize(spec.values, lap.default_zero_tol);
             try w.printFloat(a, prec);
             try w.writeByte('\t');
             try w.printFloat(if (config.persistent) b else radiusScale(a), prec);
-            try w.print("\t{d}\t{d}\t{d}\t{d}", .{ k, spec.values.len, s.zeros, s.nonzero });
+            try w.print("\t{d}\t{d}\t{d}\t{d}", .{ k, size, s.zeros, s.nonzero });
             for ([_]f64{ s.min, s.max, s.mean, s.std, s.median, s.sum_squares }) |x| {
                 try w.writeByte('\t');
-                try w.printFloat(x, prec);
+                // Not available from the sparse path.
+                if (std.math.isNan(x)) try w.writeByte('-') else try w.printFloat(x, prec);
             }
             try w.writeByte('\n');
         }
@@ -734,7 +752,7 @@ fn analyze(
     } else if (config.image) |grid| {
         try writeImage(allocator, w, analysis.homology.pairs, grid, config);
     } else if (config.laplacian) |grid| {
-        try writeLaplacian(allocator, w, log, path, analysis.filtration.simplices, grid, config);
+        try writeLaplacian(allocator, w, log, path, analysis.filtration.simplices, analysis.homology.pairs, grid, config);
     } else if (config.cycles) {
         reported = try writeCycles(allocator, w, atoms, points, analysis, config);
     } else {
