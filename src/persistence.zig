@@ -1,4 +1,9 @@
-//! Z/2 persistent homology of a filtered simplicial complex of dimension <= 3.
+//! Persistent homology of a filtered simplicial complex of dimension <= 3,
+//! over Z/2 by default or over Z/p for a prime p (`Options.coefficient`).
+//!
+//! The Z/p reduction (`ReducerModP`) works on oriented boundaries with
+//! coefficient-carrying columns and uses the same clearing; everything below
+//! describes the Z/2 reduction.
 //!
 //! The boundary matrix is reduced column by column with the twist (clearing)
 //! optimization: dimensions are processed from high to low, and the column of
@@ -102,13 +107,21 @@ pub const CycleStore = struct {
 
 pub const Options = struct {
     /// Keep the reduced columns of finite dimension 1 and 2 pairs in
-    /// `Result.cycles`.
+    /// `Result.cycles`. Only supported with `coefficient == 2`.
     keep_cycles: bool = false,
     /// Only keep columns of pairs with `death - birth >= cycle_min_persistence`.
     /// With a positive value the kept columns are copied out and the rest
     /// freed; with the default every column is kept in place.
     cycle_min_persistence: f64 = 0.0,
+    /// Coefficient field Z/p. Must be a prime below `max_coefficient`.
+    /// 2 uses the Z/2 reduction; any other prime a reduction with oriented
+    /// boundaries and coefficient-carrying columns.
+    coefficient: u16 = 2,
 };
+
+/// Exclusive upper bound for `Options.coefficient`; keeps every product of
+/// two coefficients well inside a `u32`.
+pub const max_coefficient: u16 = 1 << 15;
 
 pub const Error = error{
     /// A face of a simplex does not appear earlier in the input.
@@ -119,8 +132,24 @@ pub const Error = error{
     InvalidSimplex,
     /// More than `maxInt(u32) - 1` simplices.
     TooManySimplices,
+    /// `Options.coefficient` is not a prime below `max_coefficient`.
+    InvalidCoefficient,
+    /// The combination of options is not supported (`keep_cycles` with a
+    /// coefficient other than 2).
+    UnsupportedOption,
     OutOfMemory,
 };
+
+/// True if `p` is a valid `Options.coefficient`: a prime below
+/// `max_coefficient`.
+pub fn isValidCoefficient(p: u16) bool {
+    if (p < 2 or p >= max_coefficient) return false;
+    var d: u16 = 2;
+    while (@as(u32, d) * d <= p) : (d += 1) {
+        if (p % d == 0) return false;
+    }
+    return true;
+}
 
 /// `simplices` must already be in filtration order: every face precedes its
 /// cofaces (ties broken by the caller). Returns `error.MissingFace` if a face
@@ -135,9 +164,16 @@ pub fn compute(allocator: Allocator, simplices: []const Simplex) Error!Result {
     return reduce(allocator, simplices, .twist, .{});
 }
 
-/// `compute` with options, e.g. to keep representative cycles.
+/// `compute` with options, e.g. to keep representative cycles or to use
+/// Z/p coefficients. Returns `error.InvalidCoefficient` if
+/// `options.coefficient` is not a prime below `max_coefficient`, and
+/// `error.UnsupportedOption` for `keep_cycles` with a coefficient other
+/// than 2. Pairs follow the same conventions as `compute`.
 pub fn computeWithOptions(allocator: Allocator, simplices: []const Simplex, options: Options) Error!Result {
-    return reduce(allocator, simplices, .twist, options);
+    if (options.coefficient == 2) return reduce(allocator, simplices, .twist, options);
+    if (!isValidCoefficient(options.coefficient)) return error.InvalidCoefficient;
+    if (options.keep_cycles) return error.UnsupportedOption;
+    return reduceModP(allocator, simplices, .twist, options.coefficient);
 }
 
 /// Sort simplices in place into a valid filtration order: by value, then
@@ -343,12 +379,20 @@ fn reduce(allocator: Allocator, simplices: []const Simplex, strategy: Strategy, 
         },
     }
 
+    const pairs = try collectPairs(allocator, simplices, is_death, death_of);
+    errdefer allocator.free(pairs);
+    const cycles: CycleStore = if (options.keep_cycles) try keepCycles(&r, options) else .{};
+    return .{ .pairs = pairs, .cycles = cycles };
+}
+
+/// One pair per simplex whose reduced column is zero, sorted by
+/// `pairLessThan`.
+fn collectPairs(allocator: Allocator, simplices: []const Simplex, is_death: []const bool, death_of: []const u32) Error![]Pair {
     var n_pairs: usize = 0;
     for (is_death) |d| {
         if (!d) n_pairs += 1;
     }
     const pairs = try allocator.alloc(Pair, n_pairs);
-    errdefer allocator.free(pairs);
 
     var m: usize = 0;
     for (simplices, 0..) |s, i| {
@@ -366,8 +410,204 @@ fn reduce(allocator: Allocator, simplices: []const Simplex, strategy: Strategy, 
     std.debug.assert(m == n_pairs);
 
     std.sort.pdq(Pair, pairs, {}, pairLessThan);
-    const cycles: CycleStore = if (options.keep_cycles) try keepCycles(&r, options) else .{};
-    return .{ .pairs = pairs, .cycles = cycles };
+    return pairs;
+}
+
+/// Boundary-matrix reduction over Z/p for an odd prime p (any prime works;
+/// p = 2 is used by tests as a cross-check of the Z/2 reducer).
+///
+/// A simplex `[v0 < v1 < ... < vd]` has the oriented boundary
+/// `sum_k (-1)^k [v0 .. ^vk .. vd]`. Columns are sparse lists of
+/// (row, coefficient) pairs in ascending row order, with coefficients in
+/// `1..p-1`. Every stored reduced column is scaled so that its pivot
+/// coefficient is 1; eliminating a pivot `c` then adds `(p - c)` times the
+/// stored column. Clearing is valid over any field and is applied exactly as
+/// in the Z/2 reducer.
+const ReducerModP = struct {
+    allocator: Allocator,
+    simplices: []const Simplex,
+    faces: []const [4]u32,
+    p: u32,
+    death_of: []u32,
+    is_death: []bool,
+    col_off: []usize,
+    col_len: []u32,
+    store_rows: std.ArrayList(u32) = .empty,
+    store_coefs: std.ArrayList(u16) = .empty,
+    cur_rows: std.ArrayList(u32) = .empty,
+    cur_coefs: std.ArrayList(u16) = .empty,
+    tmp_rows: std.ArrayList(u32) = .empty,
+    tmp_coefs: std.ArrayList(u16) = .empty,
+
+    fn deinit(self: *ReducerModP) void {
+        const a = self.allocator;
+        self.store_rows.deinit(a);
+        self.store_coefs.deinit(a);
+        self.cur_rows.deinit(a);
+        self.cur_coefs.deinit(a);
+        self.tmp_rows.deinit(a);
+        self.tmp_coefs.deinit(a);
+    }
+
+    /// Load the oriented boundary of simplex `j` into `cur`.
+    fn loadBoundary(self: *ReducerModP, j: u32) Error!void {
+        const a = self.allocator;
+        const s = self.simplices[j];
+        const nv: usize = @as(usize, s.dim) + 1;
+        self.cur_rows.clearRetainingCapacity();
+        self.cur_coefs.clearRetainingCapacity();
+        try self.cur_rows.ensureTotalCapacity(a, nv);
+        try self.cur_coefs.ensureTotalCapacity(a, nv);
+        if (s.dim == 0) return;
+        // `faces[j]` is sorted by filtration index; recover for each face the
+        // position k of the vertex it omits, which fixes the sign (-1)^k.
+        for (self.faces[j][0..nv]) |fi| {
+            const fv = self.simplices[fi].vertices;
+            var k: usize = 0;
+            while (k + 1 < nv and fv[k] == s.vertices[k]) k += 1;
+            self.cur_rows.appendAssumeCapacity(fi);
+            self.cur_coefs.appendAssumeCapacity(if (k % 2 == 0) 1 else @intCast(self.p - 1));
+        }
+    }
+
+    fn reduceColumn(self: *ReducerModP, j: u32) Error!void {
+        const a = self.allocator;
+        try self.loadBoundary(j);
+
+        while (self.cur_rows.items.len > 0) {
+            const last = self.cur_rows.items.len - 1;
+            const pivot = self.cur_rows.items[last];
+            if (self.death_of[pivot] == none) break;
+            const off = self.col_off[pivot];
+            const len = self.col_len[pivot];
+            const factor = self.p - self.cur_coefs.items[last];
+            try self.addScaled(self.store_rows.items[off..][0..len], self.store_coefs.items[off..][0..len], factor);
+        }
+
+        const rows = self.cur_rows.items;
+        if (rows.len == 0) return;
+        const coefs = self.cur_coefs.items;
+        const pivot = rows[rows.len - 1];
+        const inv = inverse(coefs[coefs.len - 1], self.p);
+        if (inv != 1) {
+            for (coefs) |*c| c.* = @intCast((@as(u32, c.*) * inv) % self.p);
+        }
+        self.death_of[pivot] = j;
+        self.is_death[j] = true;
+        self.col_off[pivot] = self.store_rows.items.len;
+        self.col_len[pivot] = @intCast(rows.len);
+        try self.store_rows.appendSlice(a, rows);
+        try self.store_coefs.appendSlice(a, coefs);
+    }
+
+    /// cur <- cur + factor * other (rows ascending), dropping zero entries.
+    fn addScaled(self: *ReducerModP, other_rows: []const u32, other_coefs: []const u16, factor: u32) Error!void {
+        const a = self.allocator;
+        const p = self.p;
+        const xr = self.cur_rows.items;
+        const xc = self.cur_coefs.items;
+        self.tmp_rows.clearRetainingCapacity();
+        self.tmp_coefs.clearRetainingCapacity();
+        try self.tmp_rows.ensureTotalCapacity(a, xr.len + other_rows.len);
+        try self.tmp_coefs.ensureTotalCapacity(a, xr.len + other_rows.len);
+        var i: usize = 0;
+        var k: usize = 0;
+        while (i < xr.len and k < other_rows.len) {
+            const xa = xr[i];
+            const ob = other_rows[k];
+            if (xa < ob) {
+                self.tmp_rows.appendAssumeCapacity(xa);
+                self.tmp_coefs.appendAssumeCapacity(xc[i]);
+                i += 1;
+            } else if (ob < xa) {
+                self.tmp_rows.appendAssumeCapacity(ob);
+                self.tmp_coefs.appendAssumeCapacity(@intCast((factor * other_coefs[k]) % p));
+                k += 1;
+            } else {
+                const c = (xc[i] + factor * other_coefs[k]) % p;
+                if (c != 0) {
+                    self.tmp_rows.appendAssumeCapacity(xa);
+                    self.tmp_coefs.appendAssumeCapacity(@intCast(c));
+                }
+                i += 1;
+                k += 1;
+            }
+        }
+        self.tmp_rows.appendSliceAssumeCapacity(xr[i..]);
+        self.tmp_coefs.appendSliceAssumeCapacity(xc[i..]);
+        while (k < other_rows.len) : (k += 1) {
+            self.tmp_rows.appendAssumeCapacity(other_rows[k]);
+            self.tmp_coefs.appendAssumeCapacity(@intCast((factor * other_coefs[k]) % p));
+        }
+        std.mem.swap(std.ArrayList(u32), &self.cur_rows, &self.tmp_rows);
+        std.mem.swap(std.ArrayList(u16), &self.cur_coefs, &self.tmp_coefs);
+    }
+};
+
+/// Multiplicative inverse of `c` (non-zero) modulo the prime `p`, by
+/// Fermat's little theorem.
+fn inverse(c: u32, p: u32) u32 {
+    var result: u32 = 1;
+    var base: u32 = c % p;
+    var e: u32 = p - 2;
+    while (e > 0) : (e >>= 1) {
+        if (e & 1 != 0) result = (result * base) % p;
+        base = (base * base) % p;
+    }
+    return result;
+}
+
+fn reduceModP(allocator: Allocator, simplices: []const Simplex, strategy: Strategy, p: u16) Error!Result {
+    std.debug.assert(isValidCoefficient(p));
+    const n = simplices.len;
+    if (n >= none) return error.TooManySimplices;
+
+    const faces = try buildBoundaries(allocator, simplices);
+    defer allocator.free(faces);
+
+    const death_of = try allocator.alloc(u32, n);
+    defer allocator.free(death_of);
+    @memset(death_of, none);
+    const is_death = try allocator.alloc(bool, n);
+    defer allocator.free(is_death);
+    @memset(is_death, false);
+    const col_off = try allocator.alloc(usize, n);
+    defer allocator.free(col_off);
+    const col_len = try allocator.alloc(u32, n);
+    defer allocator.free(col_len);
+
+    var r: ReducerModP = .{
+        .allocator = allocator,
+        .simplices = simplices,
+        .faces = faces,
+        .p = p,
+        .death_of = death_of,
+        .is_death = is_death,
+        .col_off = col_off,
+        .col_len = col_len,
+    };
+    defer r.deinit();
+
+    switch (strategy) {
+        .twist => {
+            var d: u8 = 3;
+            while (d >= 1) : (d -= 1) {
+                for (simplices, 0..) |s, j| {
+                    if (s.dim != d) continue;
+                    if (death_of[j] != none) continue;
+                    try r.reduceColumn(@intCast(j));
+                }
+            }
+        },
+        .naive => {
+            for (simplices, 0..) |s, j| {
+                if (s.dim == 0) continue;
+                try r.reduceColumn(@intCast(j));
+            }
+        },
+    }
+
+    return .{ .pairs = try collectPairs(allocator, simplices, is_death, death_of) };
 }
 
 /// Move the reduced columns of finite dimension 1 and 2 pairs out of the
@@ -945,4 +1185,269 @@ test "solid grid with random lower-star filtration is contractible" {
     try testing.expectEqual([4]u32{ 1, 0, 0, 0 }, essentialCounts(res.pairs));
     // Below every vertex value nothing exists yet.
     try testing.expectEqual([3]u32{ 0, 0, 0 }, betti(res.pairs, -1));
+}
+
+// --- Z/p coefficients ---
+
+fn computeModP(a: Allocator, s: []const Simplex, p: u16) Error!Result {
+    return computeWithOptions(a, s, .{ .coefficient = p });
+}
+
+test "coefficient validation" {
+    const a = testing.allocator;
+    const s = [_]Simplex{ sx(&.{0}, 0), sx(&.{1}, 0), sx(&.{ 0, 1 }, 1) };
+    for ([_]u16{ 0, 1, 4, 9, 15, 25, 32767, 32771, 65535 }) |p| {
+        try testing.expect(!isValidCoefficient(p));
+        try testing.expectError(error.InvalidCoefficient, computeModP(a, &s, p));
+    }
+    for ([_]u16{ 2, 3, 5, 7, 11, 13, 97, 32749 }) |p| {
+        try testing.expect(isValidCoefficient(p));
+        var res = try computeModP(a, &s, p);
+        defer res.deinit(a);
+        try testing.expectEqual(@as(usize, 2), res.pairs.len);
+    }
+    try testing.expectError(error.UnsupportedOption, computeWithOptions(a, &s, .{ .coefficient = 3, .keep_cycles = true }));
+    var res = try computeWithOptions(a, &s, .{ .coefficient = 2, .keep_cycles = true });
+    res.deinit(a);
+}
+
+test "inverse modulo a prime" {
+    for ([_]u32{ 2, 3, 5, 7, 13, 32749 }) |p| {
+        var c: u32 = 1;
+        while (c < p) : (c += if (p > 100) 97 else 1) {
+            try testing.expectEqual(@as(u32, 1), (c * inverse(c, p)) % p);
+        }
+    }
+}
+
+/// The Z/p pairs of `s` equal its Z/2 pairs, simplex indices included.
+fn expectSameAsZ2(a: Allocator, s: []const Simplex, p: u16) !void {
+    var z2 = try compute(a, s);
+    defer z2.deinit(a);
+    var zp = try computeModP(a, s, p);
+    defer zp.deinit(a);
+    try expectPairsEqual(z2.pairs, zp.pairs);
+}
+
+test "Z/p equals Z/2 on torsion-free complexes" {
+    const a = testing.allocator;
+    for ([_]u16{ 3, 7, 32749 }) |p| {
+        const tet = tetrahedron(true);
+        try expectSameAsZ2(a, &tet, p);
+        try expectSameAsZ2(a, tet[0..14], p);
+
+        var tri = [_]Simplex{
+            sx(&.{0}, 0),         sx(&.{1}, 0),      sx(&.{2}, 0),
+            sx(&.{ 0, 1 }, 1),    sx(&.{ 0, 2 }, 2), sx(&.{ 1, 2 }, 3),
+            sx(&.{ 0, 1, 2 }, 5),
+        };
+        sortFiltration(&tri);
+        try expectSameAsZ2(a, &tri, p);
+
+        const torus = try gridSurface(a, 3, false);
+        defer a.free(torus);
+        try expectSameAsZ2(a, torus, p);
+
+        // A random lower-star filtration of a solid triangulated cube.
+        const g = 6;
+        const grid = try gridComplex(a, g);
+        defer a.free(grid);
+        var prng = std.Random.DefaultPrng.init(p);
+        const vals = try a.alloc(f64, g * g * g);
+        defer a.free(vals);
+        for (vals) |*v| v.* = prng.random().float(f64);
+        assignLowerStar(grid, vals);
+        sortFiltration(grid);
+        try expectSameAsZ2(a, grid, p);
+    }
+}
+
+test "Z/p random complexes: twist vs naive, Euler characteristic, sublevel Betti numbers" {
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7a2f70);
+    const rng = prng.random();
+    for (0..150) |iter| {
+        const nv = 3 + rng.uintLessThan(u32, 12);
+        const s = try randomComplex(a, rng, nv, 0.2 + 0.7 * rng.float(f64), 0.3 + 0.7 * rng.float(f64));
+        defer a.free(s);
+        sortFiltration(s);
+
+        // The Z/p reducer with p = 2 must reproduce the Z/2 reducer exactly.
+        {
+            var z2 = try compute(a, s);
+            defer z2.deinit(a);
+            var as_p = try reduceModP(a, s, .twist, 2);
+            defer as_p.deinit(a);
+            try expectPairsEqual(z2.pairs, as_p.pairs);
+        }
+
+        const p: u16 = if (iter % 2 == 0) 3 else 7;
+        var res = try computeModP(a, s, p);
+        defer res.deinit(a);
+        var ref = try reduceModP(a, s, .naive, p);
+        defer ref.deinit(a);
+        try expectSorted(res.pairs);
+        try expectPairsEqual(ref.pairs, res.pairs);
+
+        var n_finite: usize = 0;
+        for (res.pairs) |pr| {
+            try testing.expectEqual(s[pr.birth_simplex].dim, pr.dim);
+            if (!pr.isEssential()) {
+                n_finite += 1;
+                try testing.expectEqual(pr.dim + 1, s[pr.death_simplex].dim);
+                try testing.expect(pr.birth_simplex < pr.death_simplex);
+            }
+        }
+        try testing.expectEqual(s.len, res.pairs.len + n_finite);
+        const ess = essentialCounts(res.pairs);
+        const alt = @as(i64, ess[0]) - @as(i64, ess[1]) + @as(i64, ess[2]) - @as(i64, ess[3]);
+        try testing.expectEqual(eulerCharacteristic(s), alt);
+        try testing.expectEqual(try componentCount(a, s, nv), ess[0]);
+
+        var t: f64 = 0;
+        while (t <= 10) : (t += 1) {
+            var m: usize = 0;
+            while (m < s.len and s[m].value <= t) m += 1;
+            var sub = try computeModP(a, s[0..m], p);
+            defer sub.deinit(a);
+            const sub_ess = essentialCounts(sub.pairs);
+            try testing.expectEqual([3]u32{ sub_ess[0], sub_ess[1], sub_ess[2] }, betti(res.pairs, t));
+        }
+    }
+}
+
+/// Minimal 6-vertex triangulation of the real projective plane, with
+/// vertices at 0, edges at 1 and triangles at 2.
+fn projectivePlane(a: Allocator) ![]Simplex {
+    const triangles = [10][3]u32{
+        .{ 0, 1, 2 }, .{ 0, 2, 3 }, .{ 0, 3, 4 }, .{ 0, 4, 5 }, .{ 0, 1, 5 },
+        .{ 1, 2, 4 }, .{ 1, 3, 4 }, .{ 1, 3, 5 }, .{ 2, 3, 5 }, .{ 2, 4, 5 },
+    };
+    var set: std.AutoHashMapUnmanaged([4]u32, void) = .empty;
+    defer set.deinit(a);
+    for (triangles) |t| try addWithFaces(a, &set, &t);
+    const s = try setToSimplices(a, &set);
+    for (s) |*x| x.value = @floatFromInt(x.dim);
+    sortFiltration(s);
+    return s;
+}
+
+test "real projective plane: Z/2 sees the torsion, Z/3 does not" {
+    const a = testing.allocator;
+    const s = try projectivePlane(a);
+    defer a.free(s);
+    try testing.expectEqual(@as(usize, 6 + 15 + 10), s.len);
+
+    var z2 = try compute(a, s);
+    defer z2.deinit(a);
+    try testing.expectEqual([4]u32{ 1, 1, 1, 0 }, essentialCounts(z2.pairs));
+    try testing.expectEqual([3]u32{ 1, 10, 0 }, betti(z2.pairs, 1));
+
+    for ([_]u16{ 3, 7 }) |p| {
+        var zp = try computeModP(a, s, p);
+        defer zp.deinit(a);
+        try expectSorted(zp.pairs);
+        try testing.expectEqual([4]u32{ 1, 0, 0, 0 }, essentialCounts(zp.pairs));
+        try testing.expectEqual([3]u32{ 1, 10, 0 }, betti(zp.pairs, 1));
+        // 6 H0 pairs, then all 10 H1 classes born at 1 die at 2.
+        try testing.expectEqual(@as(usize, 6 + 10), zp.pairs.len);
+        for (zp.pairs[6..]) |pr| try expectPair(pr, 1, 1, 2);
+    }
+}
+
+/// Triangulated g x g grid with the identifications of a torus, or of a
+/// Klein bottle if `twisted` (crossing the j seam reflects i). Vertices at
+/// 0, edges at 1, triangles at 2.
+fn gridSurface(a: Allocator, g: u32, twisted: bool) ![]Simplex {
+    const vertex = struct {
+        fn f(gg: u32, tw: bool, i: u32, j: u32) u32 {
+            var ii = i % gg;
+            if (j >= gg and tw) ii = (gg - ii) % gg;
+            return ii * gg + j % gg;
+        }
+    }.f;
+    var set: std.AutoHashMapUnmanaged([4]u32, void) = .empty;
+    defer set.deinit(a);
+    for (0..g) |iu| {
+        for (0..g) |ju| {
+            const i: u32 = @intCast(iu);
+            const j: u32 = @intCast(ju);
+            const v00 = vertex(g, twisted, i, j);
+            const v10 = vertex(g, twisted, i + 1, j);
+            const v01 = vertex(g, twisted, i, j + 1);
+            const v11 = vertex(g, twisted, i + 1, j + 1);
+            try addWithFaces(a, &set, &.{ v00, v10, v11 });
+            try addWithFaces(a, &set, &.{ v00, v01, v11 });
+        }
+    }
+    const s = try setToSimplices(a, &set);
+    for (s) |*x| x.value = @floatFromInt(x.dim);
+    sortFiltration(s);
+    return s;
+}
+
+test "Klein bottle: Z/2 and Z/3 Betti numbers differ" {
+    const a = testing.allocator;
+    const g = 4;
+    const s = try gridSurface(a, g, true);
+    defer a.free(s);
+    try testing.expectEqual(@as(usize, g * g + 3 * g * g + 2 * g * g), s.len);
+    try testing.expectEqual(@as(i64, 0), eulerCharacteristic(s));
+
+    var z2 = try compute(a, s);
+    defer z2.deinit(a);
+    try testing.expectEqual([4]u32{ 1, 2, 1, 0 }, essentialCounts(z2.pairs));
+    for ([_]u16{ 3, 7 }) |p| {
+        var zp = try computeModP(a, s, p);
+        defer zp.deinit(a);
+        try testing.expectEqual([4]u32{ 1, 1, 0, 0 }, essentialCounts(zp.pairs));
+    }
+    // The torus built the same way has no torsion.
+    const t = try gridSurface(a, g, false);
+    defer a.free(t);
+    try expectSameAsZ2(a, t, 3);
+}
+
+test "Moebius band: field-dependent pairs with field-independent final homology" {
+    // Triangles {i, i+1, i+2} mod 5. The boundary circle (edges {i, i+2})
+    // comes first at 1, the core edges at 2, the triangles at 3. The boundary
+    // is twice the core in H1, so it dies over Z/2 but survives over Z/3.
+    // A Moebius band embeds in R^3, so filtrations of 3D complexes can have
+    // field-dependent pairs although every complex in them is torsion-free.
+    const a = testing.allocator;
+    var list: std.ArrayList(Simplex) = .empty;
+    defer list.deinit(a);
+    for (0..5) |v| try list.append(a, sx(&.{@intCast(v)}, 0));
+    for (0..5) |iu| {
+        const i: u32 = @intCast(iu);
+        var b = [2]u32{ i, (i + 2) % 5 };
+        std.sort.insertion(u32, &b, {}, std.sort.asc(u32));
+        try list.append(a, sx(&b, 1));
+        var c = [2]u32{ i, (i + 1) % 5 };
+        std.sort.insertion(u32, &c, {}, std.sort.asc(u32));
+        try list.append(a, sx(&c, 2));
+        var t = [3]u32{ i, (i + 1) % 5, (i + 2) % 5 };
+        std.sort.insertion(u32, &t, {}, std.sort.asc(u32));
+        try list.append(a, sx(&t, 3));
+    }
+    sortFiltration(list.items);
+
+    var z2 = try compute(a, list.items);
+    defer z2.deinit(a);
+    var z3 = try computeModP(a, list.items, 3);
+    defer z3.deinit(a);
+    try testing.expectEqual([4]u32{ 1, 1, 0, 0 }, essentialCounts(z2.pairs));
+    try testing.expectEqual([4]u32{ 1, 1, 0, 0 }, essentialCounts(z3.pairs));
+
+    // H1 pairs follow the 5 H0 pairs.
+    const h1_z2 = z2.pairs[5..];
+    try testing.expectEqual(@as(usize, 6), h1_z2.len);
+    try expectPair(h1_z2[0], 1, 1, 3);
+    for (h1_z2[1..5]) |pr| try expectPair(pr, 1, 2, 3);
+    try expectPair(h1_z2[5], 1, 2, inf);
+
+    const h1_z3 = z3.pairs[5..];
+    try testing.expectEqual(@as(usize, 6), h1_z3.len);
+    try expectPair(h1_z3[0], 1, 1, inf);
+    for (h1_z3[1..]) |pr| try expectPair(pr, 1, 2, 3);
 }
