@@ -83,6 +83,19 @@ among themselves. The values agree with GUDHI (`scripts/compare_distance.py`).
 ztopo --atoms CA --radius 0 --distance reference.pdb models/*.pdb
 ```
 
+`--rips LENGTH` uses the Vietoris-Rips complex of the atom centres instead of
+the alpha complex: every set of atoms within `LENGTH` Angstrom of each other
+is a simplex, born at its longest edge. Values are then lengths in Angstrom
+(the `radius` columns are half of them) and atomic radii are ignored.
+`--rips-dim` sets the largest simplices (default 2, which gives H0 and H1; 3
+adds H2). Rips complexes grow fast, so this is for selections such as a
+C-alpha trace with a threshold of 8 to 16 Angstrom; a complex above 10 million
+simplices is refused. `--voids` and `--measure` need the alpha complex.
+
+```bash
+ztopo --atoms CA --rips 10 --cycles structure.pdb
+```
+
 `--atoms`, `--elements` and `--chains` restrict the atoms, and `--radius`
 replaces the van der Waals radii. The unweighted alpha complex of the C-alpha
 trace, as used by many point-cloud methods, is:

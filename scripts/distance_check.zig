@@ -24,7 +24,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
     var buffer: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const w = &stdout.interface;
     if (std.mem.eql(u8, args[1], "bench")) {
         try bench(init.gpa, init.io, w);

@@ -45,6 +45,12 @@ const usage_text =
     \\                          over the pairs kept by --min-persistence
     \\  --grid-scale <alpha|radius>  Unit of the grids and --sigma: alpha (A^2) or
     \\                          the signed radius sqrt(|alpha|) in A [alpha]
+    \\  --rips <LENGTH>         Use the Vietoris-Rips complex of the atom centres
+    \\                          with edges up to LENGTH A (or "inf") instead of
+    \\                          the alpha complex; values are edge lengths in A
+    \\                          and radii are ignored
+    \\  --rips-dim <1|2|3>      Largest simplices of --rips; homology is reported
+    \\                          below this dimension [2]
     \\  --atoms <NAMES>         Keep only atoms with these names, e.g. CA or N,CA,C
     \\  --elements <SYMBOLS>    Keep only these elements, e.g. C,N
     \\  --chains <IDS>          Keep only these chains
@@ -83,6 +89,8 @@ const Config = struct {
     image: ?ztopo.vectorize.ImageGrid = null,
     sigma: f64 = 1.0,
     distance: ?[]const u8 = null,
+    rips: ?f64 = null,
+    rips_dim: u8 = 2,
     /// Diagram of the `distance` structure, computed once per run.
     reference: []const ztopo.persistence.Pair = &.{},
     cycles: bool = false,
@@ -231,6 +239,15 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
         } else if (eql(u8, a, "--image")) {
             const v = nextValue(args, &i);
             config.image = parseImage(v) orelse fail("invalid --image, expected BLO:BHI:PMAX:N: {s}", .{v});
+        } else if (eql(u8, a, "--rips")) {
+            const v = nextValue(args, &i);
+            const length = if (eql(u8, v, "inf")) std.math.inf(f64) else parseFloat(a, v);
+            if (length < 0.0) fail("--rips must not be negative", .{});
+            config.rips = length;
+        } else if (eql(u8, a, "--rips-dim")) {
+            const v = nextValue(args, &i);
+            config.rips_dim = std.fmt.parseInt(u8, v, 10) catch fail("invalid --rips-dim: {s}", .{v});
+            if (config.rips_dim < 1 or config.rips_dim > 3) fail("--rips-dim must be 1, 2 or 3", .{});
         } else if (eql(u8, a, "--distance")) {
             config.distance = nextValue(args, &i);
         } else if (eql(u8, a, "--sigma")) {
@@ -272,9 +289,66 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
     const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles) + @intFromBool(config.laplacian != null) + @intFromBool(config.image != null) + @intFromBool(config.distance != null);
     if (modes > 1) fail("--voids, --cycles, --betti-curve, --image, --distance, --laplacian and --stats are exclusive", .{});
     if (config.image) |*image| image.sigma = config.sigma;
+    if (config.rips != null) {
+        if (config.voids or config.measure) fail("--voids and --measure need the alpha complex, not --rips", .{});
+        if (config.grid_scale == .radius) fail("--grid-scale radius does not apply to --rips", .{});
+        if (config.dim) |d| {
+            if (d >= config.rips_dim) fail("--dim {d} needs --rips-dim {d}", .{ d, d + 1 });
+        }
+    }
     if (config.persistent and config.laplacian == null) fail("--persistent needs --laplacian", .{});
     if (config.cycles and config.dim == 0) fail("--cycles needs --dim 1 or 2", .{});
     return .run;
+}
+
+/// Whether rows of homology dimension `k` are wanted: --dim narrows them,
+/// and a Rips complex has no homology at or above its top dimension.
+fn reportsDim(config: Config, k: usize) bool {
+    if (config.dim) |d| {
+        if (k != d) return false;
+    }
+    return config.rips == null or k < config.rips_dim;
+}
+
+/// What the filtration values are called in the output.
+fn valueName(config: Config) []const u8 {
+    return if (config.rips != null) "length" else "alpha";
+}
+
+/// The ball radius that goes with a filtration value: the signed square
+/// root of an alpha value, or half of a Rips edge length.
+fn radiusOf(config: Config, value: f64) f64 {
+    return if (config.rips != null) 0.5 * value else radiusScale(value);
+}
+
+/// The complex and its homology for one set of balls: the alpha complex,
+/// or with --rips the Vietoris-Rips complex of the centres. The Rips
+/// result is wrapped as an `Analysis` without a triangulation, and its
+/// pairs of the top dimension, which mean nothing, are dropped.
+fn computeAnalysis(
+    allocator: std.mem.Allocator,
+    points: []const ztopo.Vec3,
+    radii: []const f64,
+    config: Config,
+    homology_options: ztopo.persistence.Options,
+) !ztopo.Analysis {
+    const length = config.rips orelse
+        return ztopo.pipeline.analyzeWith(allocator, points, radii, config.probe, homology_options);
+    var result = try ztopo.rips.analyzeWith(allocator, points, .{ .max_edge_length = length, .max_dim = config.rips_dim }, homology_options);
+    errdefer result.deinit(allocator);
+    var n: usize = 0;
+    for (result.homology.pairs) |p| {
+        if (p.dim >= config.rips_dim) continue;
+        result.homology.pairs[n] = p;
+        n += 1;
+    }
+    result.homology.pairs = try allocator.realloc(result.homology.pairs, n);
+    return .{
+        .triangulation = .{ .tets = &.{}, .redundant = &.{} },
+        .filtration = result.filtration,
+        .homology = result.homology,
+        .report = .{},
+    };
 }
 
 /// Signed square root: the radius scale of an alpha value.
@@ -451,11 +525,11 @@ fn writeBettiCurve(
     defer allocator.free(curve);
 
     const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
-    try w.writeAll("alpha\tradius\tb0\tb1\tb2\n");
+    try w.print("{s}\tradius\tb0\tb1\tb2\n", .{valueName(config)});
     for (curve, 0..) |b, i| {
         const x = grid.at(i);
         const alpha_value = if (config.grid_scale == .radius) x * @abs(x) else x;
-        const radius = if (config.grid_scale == .radius) x else radiusScale(x);
+        const radius = if (config.grid_scale == .radius) x else radiusOf(config, x);
         try w.printFloat(alpha_value, prec);
         try w.writeByte('\t');
         try w.printFloat(radius, prec);
@@ -494,9 +568,7 @@ fn writeImage(
     try w.writeByte('\n');
     const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
     for (images, 0..) |image, dim| {
-        if (config.dim) |d| {
-            if (dim != d) continue;
-        }
+        if (!reportsDim(config, dim)) continue;
         try w.print("{d}", .{dim});
         for (image) |v| {
             try w.writeByte('\t');
@@ -534,9 +606,7 @@ fn writeDistance(
     const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
     try w.writeAll("dim\tpairs\tref_pairs\tbottleneck\twasserstein\tsliced_wasserstein\n");
     for (0..3) |k| {
-        if (config.dim) |d| {
-            if (k != d) continue;
-        }
+        if (!reportsDim(config, k)) continue;
         const dim: u8 = @intCast(k);
         var counts: [2]usize = .{ 0, 0 };
         for (mine) |p| counts[0] += @intFromBool(p.dim == dim);
@@ -612,9 +682,7 @@ fn writeCycles(
     try w.writeAll("dim\tbirth\tdeath\tpersistence\tsimplices\tloops\tlength\tatoms\tresidues\n");
     for (analysis.homology.pairs, 0..) |p, pi| {
         if (p.dim != 1 and p.dim != 2) continue;
-        if (config.dim) |d| {
-            if (p.dim != d) continue;
-        }
+        if (!reportsDim(config, p.dim)) continue;
         if (p.isEssential() or !(p.death - p.birth > config.min_persistence)) continue;
         var cycle = cyc.representative(allocator, analysis.homology, pi) catch |err| switch (err) {
             error.CycleNotStored => continue,
@@ -693,16 +761,15 @@ fn writeLaplacian(
 ) !void {
     const lap = ztopo.laplacian;
     const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
-    const head = if (config.persistent) "alpha\talpha_to\t" else "alpha\tradius\t";
-    try w.print("{s}dim\tsize\tzeros\tnonzero\tmin\tmax\tmean\tstd\tmedian\tsum_squares\n", .{head});
+    const name = valueName(config);
+    if (config.persistent) try w.print("{s}\t{s}_to\t", .{ name, name }) else try w.print("{s}\tradius\t", .{name});
+    try w.writeAll("dim\tsize\tzeros\tnonzero\tmin\tmax\tmean\tstd\tmedian\tsum_squares\n");
     const rows: usize = if (config.persistent) grid.n - 1 else grid.n;
     for (0..rows) |i| {
         const a = gridAlpha(grid, i, config.grid_scale);
         const b = if (config.persistent) gridAlpha(grid, i + 1, config.grid_scale) else a;
         for (0..3) |k| {
-            if (config.dim) |d| {
-                if (k != d) continue;
-            }
+            if (!reportsDim(config, k)) continue;
             // Above the dense solver's limit a Hodge Laplacian still gets
             // the part of the summary that sparse methods give; a
             // persistent Laplacian is a dense Schur complement and does not.
@@ -734,7 +801,7 @@ fn writeLaplacian(
             };
             try w.printFloat(a, prec);
             try w.writeByte('\t');
-            try w.printFloat(if (config.persistent) b else radiusScale(a), prec);
+            try w.printFloat(if (config.persistent) b else radiusOf(config, a), prec);
             try w.print("\t{d}\t{d}\t{d}\t{d}", .{ k, size, s.zeros, s.nonzero });
             for ([_]f64{ s.min, s.max, s.mean, s.std, s.median, s.sum_squares }) |x| {
                 try w.writeByte('\t');
@@ -751,9 +818,7 @@ fn writeStats(w: *std.Io.Writer, pairs: []const ztopo.persistence.Pair, config: 
     const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
     try w.writeAll("dim\tcount\tessential\ttotal_persistence\tmax_persistence\tmean_persistence\tmean_birth\tmean_death\tentropy\n");
     for (ztopo.vectorize.stats(pairs, config.min_persistence), 0..) |s, dim| {
-        if (config.dim) |d| {
-            if (dim != d) continue;
-        }
+        if (!reportsDim(config, dim)) continue;
         try w.print("{d}\t{d}\t{d}", .{ dim, s.count, s.essential });
         for ([_]f64{ s.total_persistence, s.max_persistence, s.meanPersistence(), s.mean_birth, s.mean_death, s.entropy }) |x| {
             try w.writeByte('\t');
@@ -799,8 +864,14 @@ fn analyze(
         .keep_cycles = config.cycles,
         .cycle_min_persistence = config.min_persistence,
     };
-    var analysis = ztopo.pipeline.analyzeWith(allocator, points, radii, config.probe, homology_options) catch |err|
-        return report(log, "{s}: analysis failed: {s}", .{ path, @errorName(err) });
+    var analysis = computeAnalysis(allocator, points, radii, config, homology_options) catch |err| switch (err) {
+        error.TooManySimplices => return report(
+            log,
+            "{s}: the Rips complex has more than {d} simplices; lower --rips or --rips-dim, or select fewer atoms",
+            .{ path, ztopo.rips.default_max_simplices },
+        ),
+        else => return report(log, "{s}: analysis failed: {s}", .{ path, @errorName(err) }),
+    };
     defer analysis.deinit(allocator);
 
     var reported: [3]usize = .{ 0, 0, 0 };
@@ -826,15 +897,13 @@ fn analyze(
         const simplices = analysis.filtration.simplices;
         for (analysis.homology.pairs) |p| {
             if (p.dim > 2) continue;
-            if (config.dim) |d| {
-                if (p.dim != d) continue;
-            }
+            if (!reportsDim(config, p.dim)) continue;
             if (!(p.death - p.birth > config.min_persistence)) continue;
             reported[p.dim] += 1;
             const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
             try w.print("{d}\t", .{p.dim});
-            const death_radius = if (p.isEssential()) std.math.inf(f64) else radiusScale(p.death);
-            for ([_]f64{ p.birth, p.death, p.death - p.birth, radiusScale(p.birth), death_radius }) |x| {
+            const death_radius = if (p.isEssential()) std.math.inf(f64) else radiusOf(config, p.death);
+            for ([_]f64{ p.birth, p.death, p.death - p.birth, radiusOf(config, p.birth), death_radius }) |x| {
                 if (std.math.isInf(x)) try w.writeAll("inf") else try w.printFloat(x, prec);
                 try w.writeByte('\t');
             }
@@ -856,13 +925,13 @@ fn analyze(
         try log.print(
             \\atoms: {d} ({d} redundant, {d} with unknown element)
             \\complex: {d} vertices, {d} edges, {d} triangles, {d} tetrahedra
-            \\betti at alpha={d}: b0={d} b1={d} b2={d}
+            \\betti at {s}={d}: b0={d} b1={d} b2={d}
             \\
         , .{
             atoms.len,    analysis.triangulation.redundant.len, unknown,
             c.vertices,   c.edges,                              c.triangles,
-            c.tetrahedra, config.level,                         b[0],
-            b[1],         b[2],
+            c.tetrahedra, valueName(config),                    config.level,
+            b[0],         b[1],                                 b[2],
         });
         if (config.voids) {
             try log.print("voids reported: {d}\n", .{n_voids});
@@ -901,7 +970,7 @@ fn referencePairs(arena: std.mem.Allocator, io: std.Io, path: []const u8, config
     if (loaded.atoms.len == 0) fail("{s}: no atoms selected", .{path});
     const points = try arena.alloc(ztopo.Vec3, loaded.atoms.len);
     for (loaded.atoms, points) |a, *p| p.* = a.pos;
-    const analysis = ztopo.pipeline.analyzeWith(arena, points, loaded.radii, config.probe, .{}) catch |err|
+    const analysis = computeAnalysis(arena, points, loaded.radii, config, .{}) catch |err|
         fail("{s}: analysis failed: {s}", .{ path, @errorName(err) });
     return keptPairs(arena, analysis.homology.pairs, config.min_persistence);
 }
@@ -984,7 +1053,7 @@ fn runBatch(init: std.process.Init, config: Config) !usize {
     const jobs = @max(1, @min(config.jobs orelse cpus, paths.len));
 
     var buffer: [64 * 1024]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &buffer);
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     const w = &stdout.interface;
 
     // File i lives in slot i % jobs: the slot is refilled with file
@@ -1024,7 +1093,7 @@ fn runBatch(init: std.process.Init, config: Config) !usize {
 fn runSingle(init: std.process.Init, config: Config) !void {
     const allocator = init.gpa;
     var buffer: [64 * 1024]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     var log: std.Io.Writer.Allocating = .init(allocator);
     defer log.deinit();
     const result = analyze(allocator, init.io, config.paths.items[0], config, &stdout.interface, &log.writer, !config.quiet);
@@ -1073,7 +1142,7 @@ pub fn main(init: std.process.Init) !void {
         },
         .help, .version => {
             var buffer: [4096]u8 = undefined;
-            var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+            var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
             if (action == .help) {
                 try stdout.interface.print(usage_text, .{build_options.version});
             } else {
@@ -1208,4 +1277,17 @@ test "parseImage" {
     try std.testing.expect(parseImage("0:1:-2:8") == null);
     try std.testing.expect(parseImage("1:0:2:8") == null);
     try std.testing.expect(parseImage("0:1:2:0") == null);
+}
+
+test "parseArgs: Rips options" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var config: Config = .{};
+    _ = parseArgs(arena.allocator(), &.{ "ztopo", "--rips", "inf", "--rips-dim", "3", "--dim", "2", "a.pdb" }, &config);
+    try std.testing.expect(std.math.isInf(config.rips.?));
+    try std.testing.expectEqual(@as(u8, 3), config.rips_dim);
+    var other: Config = .{};
+    _ = parseArgs(arena.allocator(), &.{ "ztopo", "--rips", "8.5", "a.pdb" }, &other);
+    try std.testing.expectEqual(@as(?f64, 8.5), other.rips);
+    try std.testing.expectEqual(@as(u8, 2), other.rips_dim);
 }

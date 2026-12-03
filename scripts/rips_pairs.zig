@@ -53,7 +53,7 @@ pub fn main(init: std.process.Init) !void {
     const t2 = std.Io.Clock.awake.now(io);
 
     var buffer: [64 * 1024]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &buffer);
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     const w = &stdout.interface;
     for (homology.pairs) |p| try w.print("{d}\t{e}\t{e}\n", .{ p.dim, p.birth, p.death });
     try w.flush();

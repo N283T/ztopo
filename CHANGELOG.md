@@ -46,6 +46,10 @@
   sliced Wasserstein distance between persistence diagrams.
 - `--distance`: distances between each input's diagram and a reference
   structure's.
+- `rips` module: Vietoris-Rips filtrations up to tetrahedra with a simplex
+  limit, usable with the existing persistence code.
+- `--rips` and `--rips-dim`: every report on the Vietoris-Rips complex of the
+  atom centres instead of the alpha complex.
 - Inputs of fewer than five points and points that are exactly coplanar or
   collinear are triangulated in their affine hull (`Triangulation.dim`,
   `Triangulation.cells()`, `alpha.buildCells`) instead of being rejected.
@@ -54,3 +58,8 @@
 
 - The triangulation warning names the file.
 - A closed output pipe ends the run quietly instead of printing an error.
+
+### Fixed
+
+- Output redirected with `>>`, or into a file shared with other commands, is
+  appended instead of overwriting the start of the file.
