@@ -93,9 +93,10 @@ the alpha complex: every set of atoms within `LENGTH` Angstrom of each other
 is a simplex, born at its longest edge. Values are then lengths in Angstrom
 (the `radius` columns are half of them) and atomic radii are ignored.
 `--rips-dim` sets the largest simplices (default 2, which gives H0 and H1; 3
-adds H2). Rips complexes grow fast, so this is for selections such as a
-C-alpha trace with a threshold of 8 to 16 Angstrom; a complex above 10 million
-simplices is refused. `--voids` and `--measure` need the alpha complex.
+adds H2). The diagram is computed Ripser-style without storing the complex,
+so a C-alpha trace works at any threshold. Only `--cycles`, `--laplacian` and
+`--coeff` other than 2 store the complex, which grows fast and is refused
+above 10 million simplices. `--voids` and `--measure` need the alpha complex.
 
 ```bash
 ztopo --atoms CA --rips 10 --cycles structure.pdb

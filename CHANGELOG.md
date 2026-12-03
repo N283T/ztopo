@@ -72,8 +72,15 @@
   package (`python/`): alpha and Rips persistence, diagram distances,
   vectorisations, union-of-balls measures and structure reading on numpy
   arrays.
+- `rips.pairs`: Rips persistence without building the complex (implicit
+  simplices, persistent cohomology, clearing, apparent and emergent pairs).
+  Its diagram equals that of the stored complex.
 
 ### Changed
+- `--rips` computes the diagram with `rips.pairs` unless the report needs the
+  stored complex (`--cycles`, `--laplacian`, `--coeff` other than 2). Among
+  simplices of equal length the birth and death atoms can differ from before;
+  the values do not.
 
 - The triangulation warning names the file.
 - A closed output pipe ends the run quietly instead of printing an error.

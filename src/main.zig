@@ -405,6 +405,7 @@ fn computeAnalysis(
 ) !ztopo.Analysis {
     const length = config.rips orelse
         return ztopo.pipeline.analyzeWith(allocator, points, radii, config.probe, homology_options);
+    if (!ripsNeedsComplex(config)) return ripsDiagram(allocator, points, length, config.rips_dim);
     var result = try ztopo.rips.analyzeWith(allocator, points, .{ .max_edge_length = length, .max_dim = config.rips_dim }, homology_options);
     errdefer result.deinit(allocator);
     var n: usize = 0;
@@ -418,6 +419,43 @@ fn computeAnalysis(
         .triangulation = .{ .tets = &.{}, .redundant = &.{} },
         .filtration = result.filtration,
         .homology = result.homology,
+        .report = .{},
+    };
+}
+
+/// Reports that read simplices other than the birth and death simplices of
+/// the pairs (cycles, Laplacians) or use another coefficient field need the
+/// stored Rips complex; the others only need the diagram.
+fn ripsNeedsComplex(config: Config) bool {
+    return config.cycles or config.laplacian != null or config.coeff != 2;
+}
+
+/// The Rips diagram from `rips.pairs`, which never stores the complex, in
+/// the shape of an `Analysis`: the filtration holds just the birth and death
+/// simplices of the pairs, so only the vertex count is known.
+fn ripsDiagram(allocator: std.mem.Allocator, points: []const ztopo.Vec3, length: f64, max_dim: u8) !ztopo.Analysis {
+    const fast = try ztopo.rips.pairs(allocator, points, .{ .max_edge_length = length, .max_dim = max_dim });
+    defer allocator.free(fast);
+    const simplices = try allocator.alloc(ztopo.persistence.Simplex, fast.len * 2);
+    errdefer allocator.free(simplices);
+    const pairs = try allocator.alloc(ztopo.persistence.Pair, fast.len);
+    for (fast, pairs, 0..) |f, *p, i| {
+        const birth: u32 = @intCast(2 * i);
+        simplices[birth] = f.birthSimplex();
+        const death = f.deathSimplex();
+        simplices[birth + 1] = death orelse simplices[birth];
+        p.* = .{
+            .dim = f.dim,
+            .birth = f.birth,
+            .death = f.death,
+            .birth_simplex = birth,
+            .death_simplex = if (death != null) birth + 1 else std.math.maxInt(u32),
+        };
+    }
+    return .{
+        .triangulation = .{ .tets = &.{}, .redundant = &.{} },
+        .filtration = .{ .simplices = simplices, .counts = .{ .vertices = @intCast(points.len) } },
+        .homology = .{ .pairs = pairs },
         .report = .{},
     };
 }
@@ -1041,7 +1079,7 @@ fn analyzePoints(
     var analysis = computeAnalysis(allocator, points, radii, config, homology_options) catch |err| switch (err) {
         error.TooManySimplices => return report(
             log,
-            "{s}: the Rips complex has more than {d} simplices; lower --rips or --rips-dim, or select fewer atoms",
+            "{s}: the Rips complex is too large (the limit is {d} simplices when the complex is stored); lower --rips or --rips-dim, or select fewer atoms",
             .{ path, ztopo.rips.default_max_simplices },
         ),
         else => return report(log, "{s}: analysis failed: {s}", .{ path, @errorName(err) }),
@@ -1100,17 +1138,13 @@ fn analyzePoints(
     if (summary) {
         const c = analysis.filtration.counts;
         const b = analysis.betti(config.level);
-        try log.print(
-            \\atoms: {d} ({d} redundant, {d} with unknown element)
-            \\complex: {d} vertices, {d} edges, {d} triangles, {d} tetrahedra
-            \\betti at {s}={d}: b0={d} b1={d} b2={d}
-            \\
-        , .{
-            atoms.len,    analysis.triangulation.redundant.len, unknown,
-            c.vertices,   c.edges,                              c.triangles,
-            c.tetrahedra, valueName(config),                    config.level,
-            b[0],         b[1],                                 b[2],
-        });
+        try log.print("atoms: {d} ({d} redundant, {d} with unknown element)\n", .{ atoms.len, analysis.triangulation.redundant.len, unknown });
+        if (config.rips != null and !ripsNeedsComplex(config)) {
+            try log.print("complex: {d} vertices (Rips simplices are not stored)\n", .{c.vertices});
+        } else {
+            try log.print("complex: {d} vertices, {d} edges, {d} triangles, {d} tetrahedra\n", .{ c.vertices, c.edges, c.triangles, c.tetrahedra });
+        }
+        try log.print("betti at {s}={d}: b0={d} b1={d} b2={d}\n", .{ valueName(config), config.level, b[0], b[1], b[2] });
         if (config.voids) {
             try log.print("voids reported: {d}\n", .{n_voids});
         } else if (config.betti_curve) |grid| {
