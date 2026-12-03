@@ -41,7 +41,11 @@ const usage_text =
     \\  --power <P>             Weight exponent of --silhouette [1]
     \\  --laplacian <LO:HI:N>   Report the spectrum summary of the Hodge Laplacians
     \\                          L0, L1, L2 of the complex at N levels; above
-    \\                          4000 simplices min and median are left out
+    \\                          4000 simplices an iterative solver is used and
+    \\                          the median is left out
+    \\  --skip-min              With --laplacian: also leave out min (the
+    \\                          smallest non-zero eigenvalue) above 4000
+    \\                          simplices, which is most of the time there
     \\  --persistent            With --laplacian: persistent Laplacians between
     \\                          consecutive levels instead
     \\  --stats                 Report per-dimension summary statistics of the
@@ -129,6 +133,7 @@ const Config = struct {
     cycles: bool = false,
     laplacian: ?ztopo.vectorize.Grid = null,
     persistent: bool = false,
+    skip_min: bool = false,
     raw_cycles: bool = false,
     grid_scale: GridScale = .alpha,
     select: Selection = .{},
@@ -281,6 +286,8 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
         } else if (eql(u8, a, "--laplacian")) {
             const v = nextValue(args, &i);
             config.laplacian = parseGrid(v) orelse fail("invalid --laplacian, expected LO:HI:N: {s}", .{v});
+        } else if (eql(u8, a, "--skip-min")) {
+            config.skip_min = true;
         } else if (eql(u8, a, "--persistent")) {
             config.persistent = true;
         } else if (eql(u8, a, "--image")) {
@@ -366,6 +373,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
     if (config.traj == null and (config.start != 0 or config.stop != null or config.stride != 1))
         fail("--start, --stop and --stride need --traj", .{});
     if (config.traj != null and config.measure) fail("--measure does not apply to --traj", .{});
+    if (config.skip_min and config.laplacian == null) fail("--skip-min needs --laplacian", .{});
     if (config.persistent and config.laplacian == null) fail("--persistent needs --laplacian", .{});
     if (config.cycles and config.coeff != 2) fail("--cycles needs --coeff 2", .{});
     if (config.cycles and config.dim == 0) fail("--cycles needs --dim 1 or 2", .{});
@@ -981,10 +989,14 @@ fn writeLaplacian(
                             .{ path, k, b, lap.max_dimension },
                         );
                         const zeros = ztopo.persistence.betti(pairs, a)[k];
-                        const sparse = lap.sparseSummary(allocator, simplices, @intCast(k), a, zeros) catch |e| switch (e) {
+                        const sparse = lap.sparseSummaryWith(allocator, simplices, @intCast(k), a, zeros, .{ .min = !config.skip_min }) catch |e| switch (e) {
                             error.NoConvergence => return report(log, "{s}: the largest eigenvalue of L{d} at alpha={d} did not converge", .{ path, k, a }),
+                            error.InvalidZeros => return report(log, "{s}: L{d} at alpha={d} has more zero eigenvalues than its Betti number {d}", .{ path, k, a, zeros }),
                             else => return e,
                         };
+                        if (!config.skip_min and sparse.nonzero > 0 and std.math.isNan(sparse.min)) {
+                            try log.print("Warning: {s}: the smallest non-zero eigenvalue of L{d} at alpha={d} did not converge\n", .{ path, k, a });
+                        }
                         size = sparse.zeros + sparse.nonzero;
                         break :dense sparse;
                     },
@@ -1000,7 +1012,8 @@ fn writeLaplacian(
             try w.print("\t{d}\t{d}\t{d}\t{d}", .{ k, size, s.zeros, s.nonzero });
             for ([_]f64{ s.min, s.max, s.mean, s.std, s.median, s.sum_squares }) |x| {
                 try w.writeByte('\t');
-                // Not available from the sparse path.
+                // Left out by the sparse path: the median always, min on
+                // request or when it did not converge.
                 if (std.math.isNan(x)) try w.writeByte('-') else try w.printFloat(x, prec);
             }
             try w.writeByte('\n');

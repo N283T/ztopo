@@ -49,9 +49,11 @@ squares of the others. `--persistent` gives the persistent Laplacians between
 consecutive levels instead. Up to 4000 simplices per dimension (a C-alpha
 trace) the whole spectrum is computed with a dense solver. Larger Hodge
 Laplacians are handled sparsely: the zero count comes from the Betti number,
-the mean, standard deviation and sum of squares are exact, the maximum comes
-from Lanczos iteration, and `min` and `median` are written as `-`. Persistent
-Laplacians are dense only.
+the mean, standard deviation and sum of squares are exact, the maximum and
+the minimum (the smallest non-zero eigenvalue) come from Lanczos iteration,
+and `median` is written as `-`. The minimum takes most of the time there
+(seconds per level for tens of thousands of simplices); `--skip-min` leaves it
+out. Persistent Laplacians are dense only.
 
 ```bash
 ztopo --atoms CA --radius 0 --laplacian 2:8:4 --grid-scale radius structure.cif.gz
@@ -185,7 +187,7 @@ Done:
 
 Planned:
 
-- Smallest non-zero eigenvalue and persistent Laplacians for large complexes
+- Median eigenvalue and persistent Laplacians for large complexes
 - Symbolic perturbation instead of the numeric tie-breaker
 
 ## Validation

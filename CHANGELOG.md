@@ -75,6 +75,11 @@
 - `rips.pairs`: Rips persistence without building the complex (implicit
   simplices, persistent cohomology, clearing, apparent and emergent pairs).
   Its diagram equals that of the stored complex.
+- `laplacian.sparseSummaryWith` and `laplacian.smallestNonzero`: the smallest
+  non-zero eigenvalue of large sparse Hodge Laplacians by thick-restart
+  Lanczos with a residual check, compared with the dense solver and scipy
+  (`scripts/compare_laplacian_min.py`). `--laplacian` reports it; `--skip-min`
+  leaves it out.
 
 ### Changed
 - `--rips` computes the diagram with `rips.pairs` unless the report needs the
@@ -86,6 +91,9 @@
 - A closed output pipe ends the run quietly instead of printing an error.
 
 ### Fixed
+
+- The dense Laplacian solver failed with `NoConvergence` on some graphs with
+  many isolated vertices.
 
 - Output redirected with `>>`, or into a file shared with other commands, is
   appended instead of overwriting the start of the file.
