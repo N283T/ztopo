@@ -947,7 +947,19 @@ pub fn symmetricEigenvalues(allocator: Allocator, a: []f64, n: usize) (Allocator
 
 /// Householder reduction of the lower triangle of `a` to tridiagonal form:
 /// diagonal `d`, subdiagonal `e[0..n-1]` (`e[n-1] = 0`).
+///
+/// A column whose part below the diagonal has norm at most `eps` times the
+/// largest entry of `a` is rounding noise and is dropped (`e[k] = 0`), which
+/// perturbs the eigenvalues no more than rounding does. Reflecting such a
+/// column instead shrinks the noise geometrically in the following columns
+/// of a matrix with many zero rows (an L0 with isolated vertices) until its
+/// square underflows and the reflection becomes NaN.
 fn tridiagonalize(a: []f64, n: usize, d: []f64, e: []f64, work: []f64) void {
+    var scale: f64 = 0.0;
+    for (0..n) |i| {
+        for (a[i * n ..][0 .. i + 1]) |x| scale = @max(scale, @abs(x));
+    }
+    const negligible = std.math.floatEps(f64) * scale;
     var k: usize = 0;
     while (k + 2 < n) : (k += 1) {
         const off = k + 1;
@@ -956,15 +968,17 @@ fn tridiagonalize(a: []f64, n: usize, d: []f64, e: []f64, work: []f64) void {
         const p = work[n..][0..len];
         // v = column k below the diagonal.
         var sigma: f64 = 0.0;
+        var largest: f64 = 0.0;
         for (v, 0..) |*x, i| {
             x.* = a[(off + i) * n + k];
-            sigma += x.* * x.*;
+            largest = @max(largest, @abs(x.*));
         }
         d[k] = a[k * n + k];
-        if (sigma == 0.0) {
+        if (largest * @sqrt(@as(f64, @floatFromInt(len))) <= negligible) {
             e[k] = 0.0;
             continue;
         }
+        for (v) |x| sigma += x * x;
         const norm = @sqrt(sigma);
         const x0 = v[0];
         const alpha = if (x0 > 0.0) -norm else norm;
@@ -1242,6 +1256,30 @@ test "eigenvalues: rotated rank-deficient matrix with repeated eigenvalues" {
     defer allocator.free(ev);
     try expectSpectrum(&diag, ev, 1e-12);
     try testing.expectEqual(@as(u32, n / 2), summarize(ev, default_zero_tol).zeros);
+}
+
+test "eigenvalues: graph Laplacian with many isolated vertices" {
+    // L0 of a random alpha complex at a low level (86 vertices, 57
+    // components). Householder used to shrink rounding noise in the zero
+    // columns until it underflowed and turned the spectrum into NaN.
+    const allocator = testing.allocator;
+    const edges = [_][2]usize{
+        .{ 3, 4 },   .{ 3, 34 },  .{ 3, 54 },  .{ 4, 17 },  .{ 5, 15 },  .{ 5, 57 },
+        .{ 6, 40 },  .{ 6, 71 },  .{ 8, 31 },  .{ 10, 15 }, .{ 11, 43 }, .{ 12, 38 },
+        .{ 13, 48 }, .{ 14, 21 }, .{ 14, 32 }, .{ 15, 18 }, .{ 16, 61 }, .{ 18, 52 },
+        .{ 22, 55 }, .{ 24, 27 }, .{ 25, 61 }, .{ 26, 44 }, .{ 28, 84 }, .{ 29, 35 },
+        .{ 37, 47 }, .{ 40, 66 }, .{ 42, 44 }, .{ 42, 50 }, .{ 44, 50 }, .{ 47, 82 },
+    };
+    const m = try graphLaplacian(allocator, 86, &edges);
+    defer allocator.free(m);
+    const ev = try symmetricEigenvalues(allocator, m, 86);
+    defer allocator.free(ev);
+    const s = summarize(ev, default_zero_tol);
+    try testing.expectEqual(@as(u32, 57), s.zeros);
+    // Reference values from numpy.linalg.eigvalsh.
+    try testing.expectApproxEqAbs(0.38196601125010515, s.min, 1e-12);
+    try testing.expectApproxEqAbs(4.302775637731993, s.max, 1e-12);
+    try testing.expectApproxEqAbs(60.0, s.mean * @as(f64, @floatFromInt(s.nonzero)), 1e-10);
 }
 
 fn sx(verts: []const u32, value: f64) Simplex {
