@@ -111,6 +111,85 @@ def test_invalid_probe_and_threshold() -> None:
         pyztopo.alpha_persistence(ring(), min_persistence=math.nan)
 
 
+# ----- Coefficient fields -----
+
+
+@pytest.mark.parametrize("path", [TRP_CAGE, *REAL_STRUCTURES], ids=lambda p: p.name)
+def test_coefficient_fields_agree_on_proteins(path: Path) -> None:
+    """Subcomplexes of a triangulation of R^3 have no torsion, so every
+    field gives the Z/2 diagram, simplices included."""
+    if not path.exists():
+        pytest.skip(f"{path} not available")
+    points, radii, _ = pyztopo.read_structure(path)
+    z2 = pyztopo.alpha_persistence(points, radii, full=True)
+    for p in (3, 5, 32749):
+        zp = pyztopo.alpha_persistence(points, radii, full=True, coefficient=p)
+        np.testing.assert_array_equal(zp.pairs, z2.pairs)
+        assert (zp.n_edges, zp.n_triangles, zp.n_tetrahedra) == (
+            z2.n_edges,
+            z2.n_triangles,
+            z2.n_tetrahedra,
+        )
+
+
+def test_invalid_coefficient() -> None:
+    assert pyztopo.max_coefficient() == 32768
+    for bad in (0, 1, 4, 15, 32768, 32771, 65537, -3, 2**40, True):
+        with pytest.raises(ValueError, match="coefficient"):
+            pyztopo.alpha_persistence(ring(), coefficient=bad)
+
+
+# ----- Hodge Laplacians -----
+
+
+def test_laplacian_of_a_ring() -> None:
+    points = ring(12)
+    radii = np.full(12, 1.5)
+    below, at_zero, above = pyztopo.laplacian_summary(points, radii, [-10.0, 0.0, 100.0])
+    assert all(s.size == 0 and s.zeros == 0 for s in below)
+    pairs = pyztopo.alpha_persistence(points, radii)
+    for level, summaries in ((0.0, at_zero), (100.0, above)):
+        assert tuple(s.zeros for s in summaries) == pyztopo.betti_numbers(pairs, level)
+        for s in summaries:
+            assert s.dense
+            assert s.zeros + s.nonzero == s.size
+            if s.nonzero:
+                assert 0 < s.min <= s.median <= s.max
+                assert s.sum_squares == pytest.approx(s.nonzero * (s.std**2 + s.mean**2))
+    # L0 is the graph Laplacian: its trace is twice the number of edges,
+    # the size of L1.
+    l0, l1, _ = at_zero
+    assert l0.mean * l0.nonzero == pytest.approx(2 * l1.size)
+    # A scalar level works too.
+    assert pyztopo.laplacian_summary(points, radii, 0.0) == [at_zero]
+    assert pyztopo.laplacian_summary(points, radii, []) == []
+
+
+def test_laplacian_above_the_dense_limit(rng: np.random.Generator) -> None:
+    points = rng.uniform(0, 20, size=(1000, 3))
+    radii = rng.uniform(1.0, 2.0, size=1000)
+    level = 4.0
+    (l0, l1, l2) = pyztopo.laplacian_summary(points, radii, level)[0]
+    assert l0.dense
+    assert not l1.dense and l1.size > 4000
+    pairs = pyztopo.alpha_persistence(points, radii)
+    assert (l0.zeros, l1.zeros, l2.zeros) == pyztopo.betti_numbers(pairs, level)
+    for s in (l1, l2):
+        assert s.zeros + s.nonzero == s.size
+        if not s.dense:
+            assert math.isnan(s.median)
+            assert s.max > 0 and s.mean > 0
+
+
+def test_laplacian_errors() -> None:
+    with pytest.raises(ValueError, match="InvalidLevels"):
+        pyztopo.laplacian_summary(ring(), None, [0.0, math.nan])
+    with pytest.raises(ValueError, match="InvalidInput"):
+        pyztopo.laplacian_summary(np.eye(3), np.array([1.0, -2.0, 1.0]), 0.0)
+    with pytest.raises(ValueError, match="1-d"):
+        pyztopo.laplacian_summary(ring(), None, np.zeros((2, 2)))
+
+
 # ----- Equality with the CLI -----
 
 
@@ -165,6 +244,38 @@ def test_real_structure_matches_cli(cli: Path, path: Path) -> None:
     if not path.exists():
         pytest.skip(f"{path} not available")
     assert assert_same_as_cli(cli, path) > 100
+
+
+@pytest.mark.cli
+def test_coefficient_matches_cli(cli: Path) -> None:
+    points, radii, _ = pyztopo.read_structure(TRP_CAGE)
+    pairs = pyztopo.alpha_persistence(points, radii, coefficient=3)
+    rows = run_cli(cli, "--coeff", "3", TRP_CAGE)
+    assert len(rows) == len(pairs)
+    for row, pair in zip(rows, pairs.tolist(), strict=True):
+        assert int(row[0]) == int(pair[0])
+        assert parse_float(row[1]) == pytest.approx(pair[1], abs=1e-9)
+        assert parse_float(row[2]) == pytest.approx(pair[2], abs=1e-9)
+
+
+@pytest.mark.cli
+def test_laplacian_matches_cli(cli: Path) -> None:
+    points, radii, _ = pyztopo.read_structure(TRP_CAGE)
+    levels = np.linspace(-2.0, 4.0, 4)
+    summaries = pyztopo.laplacian_summary(points, radii, levels)
+    rows = run_cli(cli, "--laplacian", "-2:4:4", TRP_CAGE)
+    assert len(rows) == 3 * len(levels)
+    for row in rows:
+        level = float(row[0])
+        i = int(np.argmin(np.abs(levels - level)))
+        s = summaries[i][int(row[2])]
+        assert (int(row[3]), int(row[4]), int(row[5])) == (s.size, s.zeros, s.nonzero)
+        values = [s.min, s.max, s.mean, s.std, s.median, s.sum_squares]
+        for text, value in zip(row[6:], values, strict=True):
+            if text == "-":
+                assert math.isnan(value)
+            else:
+                assert float(text) == pytest.approx(value, abs=1e-9)
 
 
 @pytest.mark.cli

@@ -10,10 +10,13 @@ lengths in Angstrom.
 from pyztopo._ffi import get_ffi, get_lib
 from pyztopo._helpers import ZtopoError, ZtopoParseError, ZtopoTooLargeError
 from pyztopo.complexes import (
+    LaplacianSummary,
     PersistenceResult,
     UnionOfBalls,
     alpha_persistence,
     betti_numbers,
+    laplacian_summary,
+    max_coefficient,
     rips_persistence,
     union_of_balls,
 )
@@ -23,6 +26,8 @@ from pyztopo.diagrams import (
     bottleneck,
     max_wasserstein_points,
     persistence_image,
+    persistence_landscape,
+    persistence_silhouette,
     sliced_wasserstein,
     summary_statistics,
     wasserstein,
@@ -39,6 +44,7 @@ def get_version() -> str:
 
 __all__ = [
     "AtomInfo",
+    "LaplacianSummary",
     "PersistenceResult",
     "Structure",
     "SummaryStatistics",
@@ -52,8 +58,12 @@ __all__ = [
     "betti_numbers",
     "bottleneck",
     "get_version",
+    "laplacian_summary",
+    "max_coefficient",
     "max_wasserstein_points",
     "persistence_image",
+    "persistence_landscape",
+    "persistence_silhouette",
     "read_structure",
     "rips_persistence",
     "sliced_wasserstein",

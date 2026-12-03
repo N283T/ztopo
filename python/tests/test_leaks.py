@@ -26,7 +26,10 @@ def peak_rss_mb() -> float:
 
 def exercise(points: np.ndarray, radii: np.ndarray) -> None:
     result = pyztopo.alpha_persistence(points, radii, full=True)
-    pyztopo.rips_persistence(points[::3], 6.0)
+    pyztopo.alpha_persistence(points[:300], radii[:300], coefficient=3)
+    pyztopo.rips_persistence(points[::3], 6.0, max_dim=3, full=True)
+    pyztopo.rips_persistence(points[::6], 5.0, coefficient=3, full=True)
+    pyztopo.laplacian_summary(points[:150], radii[:150], [-1.0, 0.0, 2.0])
     pyztopo.union_of_balls(points, radii, probe=1.4)
     long_lived = result.pairs[result.persistence > 0.3]
     pyztopo.bottleneck(result, long_lived, 1)
@@ -34,11 +37,20 @@ def exercise(points: np.ndarray, radii: np.ndarray) -> None:
     pyztopo.sliced_wasserstein(result, long_lived, 1)
     pyztopo.betti_curve(result, -3, 5, 50)
     pyztopo.persistence_image(result, (-3, 3), (0, 3), 20)
+    pyztopo.persistence_landscape(result, 1, -3, 5, 50, layers=4)
+    pyztopo.persistence_silhouette(result, -3, 5, 50, power=2.0)
     pyztopo.summary_statistics(result)
     pyztopo.read_structure(TRP_CAGE, hydrogens=True)
     for call in (
         lambda: pyztopo.alpha_persistence(points, -radii),
         lambda: pyztopo.rips_persistence(points, 100.0, max_dim=3, max_simplices=1000),
+        lambda: pyztopo.rips_persistence(
+            points, 100.0, max_dim=3, max_simplices=1000, coefficient=3
+        ),
+        lambda: pyztopo.rips_persistence(points, 6.0, coefficient=4),
+        lambda: pyztopo.alpha_persistence(points, radii, coefficient=9),
+        lambda: pyztopo.laplacian_summary(points[:50], -radii[:50], 0.0),
+        lambda: pyztopo.persistence_landscape(np.array([[1, 2, 1]]), 1, 0, 1, 3),
         lambda: pyztopo.read_structure(TRP_CAGE, model=2),
         lambda: pyztopo.bottleneck(np.array([[0, 2, 1]]), result, 0),
     ):

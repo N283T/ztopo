@@ -36,17 +36,35 @@ _CDEF = """
         uint32_t overlapping_pairs;
         uint32_t irregular_faces;
         double worst_excess;
+        uint32_t counts_known;
     } ZtopoSummary;
 
     int ztopo_alpha(const double* xyz, const double* radii, size_t n, double probe,
-                    void** out);
+                    uint32_t coefficient, void** out);
     int ztopo_rips(const double* xyz, size_t n, double max_edge_length, uint32_t max_dim,
-                   size_t max_simplices, void** out);
+                   size_t max_simplices, uint32_t coefficient, void** out);
+    uint32_t ztopo_max_coefficient(void);
     int ztopo_result_summary(void* handle, ZtopoSummary* out);
     int ztopo_result_pairs(void* handle, uint8_t* dims, double* births, double* deaths,
                            uint32_t* birth_vertices, uint32_t* death_vertices);
     int ztopo_result_redundant(void* handle, uint32_t* out);
     void ztopo_result_free(void* handle);
+
+    typedef struct {
+        size_t size;
+        uint32_t zeros;
+        uint32_t nonzero;
+        uint32_t dense;
+        double min;
+        double max;
+        double mean;
+        double std;
+        double median;
+        double sum_squares;
+    } ZtopoLaplacianSummary;
+    int ztopo_alpha_laplacian(const double* xyz, const double* radii, size_t n, double probe,
+                              const double* levels, size_t n_levels,
+                              ZtopoLaplacianSummary* out);
 
     int ztopo_union_of_balls(const double* xyz, const double* radii, size_t n, double probe,
                              double* volume, double* area,
@@ -79,6 +97,10 @@ _CDEF = """
                                 double b_lo, double b_hi, uint32_t nb,
                                 double p_lo, double p_hi, uint32_t np,
                                 double sigma, double* out);
+    int ztopo_landscape(const double* rows, size_t n, uint32_t dim, double lo, double hi,
+                        uint32_t n_samples, uint32_t layers, double* out);
+    int ztopo_silhouette(const double* rows, size_t n, double lo, double hi,
+                         uint32_t n_samples, double power, double* out);
 
     int ztopo_parse_structure(const uint8_t* bytes, size_t len, const char* name,
                               uint32_t model, uint8_t hydrogens, uint8_t hetatm,

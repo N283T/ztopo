@@ -19,9 +19,9 @@ gudhi = pytest.importorskip("gudhi")
 pytestmark = pytest.mark.gudhi
 
 
-def gudhi_diagram(tree, dim: int) -> np.ndarray:
+def gudhi_diagram(tree, dim: int, field: int = 2) -> np.ndarray:
     """GUDHI's (birth, death) pairs of one dimension with persistence > 0."""
-    tree.compute_persistence(homology_coeff_field=2, min_persistence=0.0)
+    tree.compute_persistence(homology_coeff_field=field, min_persistence=0.0)
     pairs = tree.persistence_intervals_in_dimension(dim)
     return np.asarray(pairs, dtype=np.float64).reshape(-1, 2)
 
@@ -70,27 +70,35 @@ def test_unweighted_alpha_matches_gudhi(rng: np.random.Generator) -> None:
         assert_same_diagram(ours.pairs[mask, 1:], gudhi_diagram(tree, dim), 1e-6)
 
 
-def test_protein_alpha_matches_gudhi() -> None:
+@pytest.mark.parametrize("field", [2, 3])
+def test_protein_alpha_matches_gudhi(field: int) -> None:
     points, radii, _ = pyztopo.read_structure(TRP_CAGE)
-    ours = pyztopo.alpha_persistence(points, radii, full=True)
+    ours = pyztopo.alpha_persistence(points, radii, full=True, coefficient=field)
     tree = gudhi.AlphaComplex(points=points, weights=radii**2).create_simplex_tree()
     for dim in range(3):
         mask = (ours.dims == dim) & (ours.persistence > 0)
-        assert_same_diagram(ours.pairs[mask, 1:], gudhi_diagram(tree, dim), 1e-6)
+        assert_same_diagram(ours.pairs[mask, 1:], gudhi_diagram(tree, dim, field), 1e-6)
 
 
 @pytest.mark.parametrize(("max_edge", "max_dim"), [(4.0, 2), (6.0, 3), (math.inf, 2)])
-def test_rips_matches_gudhi(max_edge: float, max_dim: int) -> None:
+@pytest.mark.parametrize("field", [2, 3])
+def test_rips_matches_gudhi(max_edge: float, max_dim: int, field: int) -> None:
     points = np.random.default_rng(7).uniform(0, 10, size=(60, 3))
-    ours = pyztopo.rips_persistence(points, max_edge, max_dim=max_dim, full=True)
+    ours = pyztopo.rips_persistence(points, max_edge, max_dim=max_dim, full=True, coefficient=field)
     rips = gudhi.RipsComplex(points=points, max_edge_length=max_edge)
     tree = rips.create_simplex_tree(max_dimension=max_dim)
-    assert tree.num_simplices() == (
-        ours.n_vertices + ours.n_edges + ours.n_triangles + ours.n_tetrahedra
-    )
+    if field == 2:
+        # Computed without storing the complex: its size is unknown.
+        assert ours.n_edges is None
+    else:
+        assert ours.n_edges is not None
+        assert ours.n_triangles is not None and ours.n_tetrahedra is not None
+        assert tree.num_simplices() == (
+            ours.n_vertices + ours.n_edges + ours.n_triangles + ours.n_tetrahedra
+        )
     for dim in range(max_dim):
-        mask = (ours.dims == dim) & (ours.persistence > 0)
-        assert_same_diagram(ours.pairs[mask, 1:], gudhi_diagram(tree, dim), 1e-9)
+        mask = ours.dims == dim
+        assert_same_diagram(ours.pairs[mask, 1:], gudhi_diagram(tree, dim, field), 1e-9)
 
 
 def random_diagram(rng: np.random.Generator, n: int) -> np.ndarray:
@@ -130,3 +138,24 @@ def test_persistence_image_matches_gudhi() -> None:
         )
         ref = pi.fit_transform([d])[0]
         np.testing.assert_allclose(image[dim].ravel(), ref, rtol=1e-9, atol=1e-12)
+
+
+def test_landscape_and_silhouette_match_gudhi() -> None:
+    """GUDHI's ``Landscape`` and ``Silhouette`` are sqrt(2) times ours."""
+    representations = pytest.importorskip("gudhi.representations")
+    points, radii, _ = pyztopo.read_structure(TRP_CAGE)
+    pairs = pyztopo.alpha_persistence(points, radii)
+    lo, hi, n, layers, power = -2.0, 8.0, 41, 4, 1.5
+    kwargs = {"resolution": n, "sample_range": [lo, hi], "keep_endpoints": True}
+    silhouette = pyztopo.persistence_silhouette(pairs, lo, hi, n, power=power)
+    for dim in range(3):
+        d = pairs[(pairs[:, 0] == dim) & np.isfinite(pairs[:, 2]), 1:]
+        if len(d) == 0:
+            continue
+        land = representations.Landscape(num_landscapes=layers, **kwargs)
+        ref_l = land.fit_transform([d])[0] / math.sqrt(2)
+        got_l = pyztopo.persistence_landscape(pairs, dim, lo, hi, n, layers=layers)
+        np.testing.assert_allclose(got_l.ravel(), ref_l, rtol=0, atol=1e-9)
+        sil = representations.Silhouette(weight=lambda p: (p[1] - p[0]) ** power, **kwargs)
+        ref_s = sil.fit_transform([d])[0] / math.sqrt(2)
+        np.testing.assert_allclose(silhouette[:, dim], ref_s, rtol=0, atol=1e-9)

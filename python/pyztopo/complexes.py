@@ -36,11 +36,13 @@ class PersistenceResult:
     #: (m, 4) int64 vertex indices of the simplex that destroys each class,
     #: padded with -1; all -1 for essential classes.
     death_vertices: NDArray[np.int64]
-    #: Simplices in the whole filtration, by dimension.
+    #: Simplices in the whole filtration, by dimension. The edge, triangle
+    #: and tetrahedron counts are None when the complex was never stored
+    #: (:func:`rips_persistence` with ``coefficient=2``).
     n_vertices: int
-    n_edges: int
-    n_triangles: int
-    n_tetrahedra: int
+    n_edges: int | None
+    n_triangles: int | None
+    n_tetrahedra: int | None
     #: Indices of input points that are not vertices of the regular
     #: triangulation (buried balls). Always empty for Rips complexes.
     redundant: NDArray[np.int64]
@@ -113,14 +115,15 @@ def _collect(handle: Any, operation: str, min_persistence: float) -> Persistence
 
     keep = (deaths - births) > min_persistence
     pairs = np.column_stack([dims.astype(np.float64), births, deaths])[keep]
+    known = bool(summary.counts_known)
     return PersistenceResult(
         pairs=np.ascontiguousarray(pairs),
         birth_vertices=_vertices(birth_v[keep]),
         death_vertices=_vertices(death_v[keep]),
         n_vertices=int(summary.n_vertices),
-        n_edges=int(summary.n_edges),
-        n_triangles=int(summary.n_triangles),
-        n_tetrahedra=int(summary.n_tetrahedra),
+        n_edges=int(summary.n_edges) if known else None,
+        n_triangles=int(summary.n_triangles) if known else None,
+        n_tetrahedra=int(summary.n_tetrahedra) if known else None,
         redundant=redundant.astype(np.int64),
         triangulation_ok=bool(summary.regular),
     )
@@ -134,6 +137,24 @@ def _check_threshold(min_persistence: float) -> float:
     return value
 
 
+def max_coefficient() -> int:
+    """Exclusive upper bound of the primes accepted as ``coefficient``."""
+    return int(get_lib().ztopo_max_coefficient())
+
+
+def _check_coefficient(coefficient: int) -> int:
+    """An int in the C API's range; the library checks that it is a prime
+    below :func:`max_coefficient`."""
+    if isinstance(coefficient, bool) or int(coefficient) != coefficient:
+        msg = f"coefficient must be an integer, got {coefficient!r}"
+        raise ValueError(msg)
+    value = int(coefficient)
+    if not 0 <= value < 2**32:
+        msg = f"coefficient must be a prime below {max_coefficient()}, got {value}"
+        raise ValueError(msg)
+    return value
+
+
 @overload
 def alpha_persistence(
     points: ArrayLike,
@@ -141,6 +162,7 @@ def alpha_persistence(
     *,
     probe: float = ...,
     min_persistence: float = ...,
+    coefficient: int = ...,
     full: Literal[False] = ...,
 ) -> NDArray[np.float64]: ...
 
@@ -152,6 +174,7 @@ def alpha_persistence(
     *,
     probe: float = ...,
     min_persistence: float = ...,
+    coefficient: int = ...,
     full: Literal[True],
 ) -> PersistenceResult: ...
 
@@ -162,9 +185,10 @@ def alpha_persistence(
     *,
     probe: float = 0.0,
     min_persistence: float = 0.0,
+    coefficient: int = 2,
     full: bool = False,
 ) -> NDArray[np.float64] | PersistenceResult:
-    """Persistent homology (Z/2) of the weighted alpha complex of balls.
+    """Persistent homology (Z/2 or Z/p) of the weighted alpha complex of balls.
 
     Ball ``i`` is centred at ``points[i]`` with radius ``radii[i] + probe``;
     ``radii=None`` means radius 0 (the ordinary alpha complex of the points).
@@ -179,6 +203,11 @@ def alpha_persistence(
         probe: Added to every radius.
         min_persistence: Keep only pairs with ``death - birth > min_persistence``
             (the CLI's ``--min-persistence``).
+        coefficient: Coefficient field Z/p, a prime below
+            :func:`max_coefficient` (the CLI's ``--coeff``); a ``ValueError``
+            otherwise. A subcomplex of a triangulation of R^3 has no torsion,
+            so the diagram is the same for every prime; other fields are
+            there to check that.
         full: Return a :class:`PersistenceResult` with birth and death simplices
             and complex sizes instead of just the pairs.
 
@@ -197,12 +226,13 @@ def alpha_persistence(
         raise ValueError(msg)
     r = None if radii is None else as_vector(radii, n, "radii")
     threshold = _check_threshold(min_persistence)
+    field = _check_coefficient(coefficient)
 
     ffi = get_ffi()
     lib = get_lib()
     out = ffi.new("void**")
     check(
-        lib.ztopo_alpha(ptr("double*", xyz), ptr("double*", r), n, float(probe), out),
+        lib.ztopo_alpha(ptr("double*", xyz), ptr("double*", r), n, float(probe), field, out),
         "alpha_persistence",
     )
     try:
@@ -226,6 +256,7 @@ def rips_persistence(
     max_dim: int = ...,
     *,
     min_persistence: float = ...,
+    coefficient: int = ...,
     max_simplices: int | None = ...,
     full: Literal[False] = ...,
 ) -> NDArray[np.float64]: ...
@@ -238,6 +269,7 @@ def rips_persistence(
     max_dim: int = ...,
     *,
     min_persistence: float = ...,
+    coefficient: int = ...,
     max_simplices: int | None = ...,
     full: Literal[True],
 ) -> PersistenceResult: ...
@@ -249,10 +281,11 @@ def rips_persistence(
     max_dim: int = 2,
     *,
     min_persistence: float = 0.0,
+    coefficient: int = 2,
     max_simplices: int | None = None,
     full: bool = False,
 ) -> NDArray[np.float64] | PersistenceResult:
-    """Persistent homology (Z/2) of the Vietoris-Rips complex of the points.
+    """Persistent homology (Z/2 or Z/p) of the Vietoris-Rips complex of the points.
 
     A simplex enters at its longest edge (plain Euclidean length, not squared),
     as in Ripser and GUDHI's ``RipsComplex``. Edges longer than
@@ -260,15 +293,30 @@ def rips_persistence(
     above ``max_dim`` are left out. Only homology dimensions below ``max_dim``
     are meaningful and returned: ``max_dim=2`` gives H0 and H1, ``max_dim=3``
     also H2. Classes still alive at ``max_edge_length`` are reported as
-    essential (``death = inf``).
+    essential (``death = inf``). Pairs with ``death == birth`` are never
+    returned, whatever ``min_persistence`` is.
+
+    With ``coefficient=2`` (the default) the pairs are computed Ripser-style
+    without storing the complex, which is much faster and leaner; the
+    simplex counts of a ``full=True`` result are then None (only
+    ``n_vertices`` is known). Other coefficients build the complex. Both
+    give the same pairs over Z/2; birth and death simplices may differ among
+    simplices of equal value.
 
     Args:
         points: (n, 3) points.
         max_edge_length: Longest edge in the complex.
         max_dim: Largest simplex dimension, 1..3.
         min_persistence: Keep only pairs with ``death - birth > min_persistence``.
-        max_simplices: Cap on the number of simplices (library default, 10
-            million, when None); exceeding it raises :class:`ZtopoTooLargeError`.
+        coefficient: Coefficient field Z/p, a prime below
+            :func:`max_coefficient` (the CLI's ``--coeff``); a ``ValueError``
+            otherwise.
+        max_simplices: Memory cap; exceeding it raises
+            :class:`ZtopoTooLargeError`. With ``coefficient=2`` it caps the
+            stored edges and, separately, the stored columns of one
+            dimension (library default 50 million); otherwise the number of
+            simplices in the complex (library default 10 million). None
+            selects the default.
         full: Return a :class:`PersistenceResult` instead of just the pairs.
     """
     xyz = as_points(points)
@@ -283,6 +331,7 @@ def rips_persistence(
         msg = f"max_simplices must be positive, got {max_simplices}"
         raise ValueError(msg)
     threshold = _check_threshold(min_persistence)
+    field = _check_coefficient(coefficient)
 
     ffi = get_ffi()
     lib = get_lib()
@@ -294,6 +343,7 @@ def rips_persistence(
             float(max_edge_length),
             int(max_dim),
             0 if max_simplices is None else int(max_simplices),
+            field,
             out,
         ),
         "rips_persistence",
@@ -357,3 +407,85 @@ def union_of_balls(points: ArrayLike, radii: ArrayLike, *, probe: float = 0.0) -
         atom_area=atom_area,
         atom_volume=atom_volume,
     )
+
+
+@dataclass(frozen=True)
+class LaplacianSummary:
+    """Spectrum summary of the Hodge Laplacian ``L_k`` at one level."""
+
+    #: Number of k-simplices in the complex at the level (the size of ``L_k``).
+    size: int
+    #: Zero eigenvalues: the Betti number ``b_k`` at the level.
+    zeros: int
+    #: Non-zero eigenvalues; the statistics below describe them and are 0
+    #: when there are none.
+    nonzero: int
+    #: True if the whole spectrum was computed. False when ``L_k`` was too
+    #: large for the dense solver and the summary came from the sparse
+    #: method, which leaves the statistics it does not compute as NaN.
+    dense: bool
+    min: float
+    max: float
+    mean: float
+    #: Population standard deviation.
+    std: float
+    median: float
+    sum_squares: float
+
+
+def laplacian_summary(
+    points: ArrayLike,
+    radii: ArrayLike | None,
+    levels: float | ArrayLike,
+    *,
+    probe: float = 0.0,
+) -> list[tuple[LaplacianSummary, LaplacianSummary, LaplacianSummary]]:
+    """Spectrum summaries of the Hodge Laplacians ``L_0``, ``L_1`` and ``L_2``
+    (real coefficients) of the weighted alpha complex of
+    :func:`alpha_persistence` at each alpha value in ``levels``.
+
+    ``L_k = B_k^T B_k + B_{k+1} B_{k+1}^T`` on the k-simplices with value
+    ``<= level``; its kernel dimension is the Betti number ``b_k``. As with
+    the CLI's ``--laplacian``, the spectrum is computed densely up to a few
+    thousand k-simplices; above that ``min``/``median`` may be NaN (see
+    :class:`LaplacianSummary`). Meant for C-alpha complexes and local
+    neighbourhoods rather than all-atom proteins at high levels.
+
+    Returns:
+        One ``(L_0, L_1, L_2)`` tuple per level.
+    """
+    xyz = as_points(points)
+    n = xyz.shape[0]
+    if n == 0:
+        msg = "points must contain at least one point"
+        raise ValueError(msg)
+    r = None if radii is None else as_vector(radii, n, "radii")
+    lv = np.ascontiguousarray(np.atleast_1d(np.asarray(levels, dtype=np.float64)))
+    if lv.ndim != 1:
+        msg = f"levels must be a number or a 1-d array, got shape {lv.shape}"
+        raise ValueError(msg)
+    m = lv.shape[0]
+    ffi = get_ffi()
+    out = ffi.new("ZtopoLaplacianSummary[]", max(3 * m, 1))
+    check(
+        get_lib().ztopo_alpha_laplacian(
+            ptr("double*", xyz), ptr("double*", r), n, float(probe), ptr("double*", lv), m, out
+        ),
+        "laplacian_summary",
+    )
+    summaries = [
+        LaplacianSummary(
+            size=int(s.size),
+            zeros=int(s.zeros),
+            nonzero=int(s.nonzero),
+            dense=bool(s.dense),
+            min=float(s.min),
+            max=float(s.max),
+            mean=float(s.mean),
+            std=float(s.std),
+            median=float(s.median),
+            sum_squares=float(s.sum_squares),
+        )
+        for s in out[0 : 3 * m]
+    ]
+    return [(summaries[3 * i], summaries[3 * i + 1], summaries[3 * i + 2]) for i in range(m)]

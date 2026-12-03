@@ -70,6 +70,12 @@ _REASONS = {
     "InvalidDirections": "at least one direction is needed",
     "InvalidGrid": "a grid needs finite bounds with hi >= lo and at least one sample",
     "InvalidSigma": "sigma must be positive and finite",
+    "InvalidLayers": "at least one landscape layer is needed",
+    "InvalidPower": "the silhouette power must be finite and >= 0",
+    "InvalidCoefficient": "the coefficient must be a prime below 32768",
+    "InvalidLevels": "a level is NaN",
+    "TooManyPoints": "too many points for the Rips simplex numbering",
+    "NoConvergence": "the eigenvalue iteration did not converge",
     "InvalidModel": "the model number must be >= 1",
     "InvalidAltlocPolicy": "unknown altloc policy",
 }

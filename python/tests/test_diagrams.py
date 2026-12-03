@@ -103,6 +103,84 @@ def test_persistence_image_small() -> None:
         pyztopo.persistence_image(A, (1, 0), (0, 1), 2)
 
 
+def reference_tents(diagram: np.ndarray, dim: int, levels: np.ndarray) -> np.ndarray:
+    """(pairs, levels) tent heights max(0, min(t - b, d - t)) of the finite
+    pairs of one dimension."""
+    rows = diagram[(diagram[:, 0] == dim) & np.isfinite(diagram[:, 2])]
+    b, d = rows[:, 1:2], rows[:, 2:3]
+    return np.maximum(0.0, np.minimum(levels[None, :] - b, d - levels[None, :]))
+
+
+def reference_landscape(diagram: np.ndarray, dim: int, levels: np.ndarray, k: int) -> np.ndarray:
+    tents = -np.sort(-reference_tents(diagram, dim, levels), axis=0)
+    out = np.zeros((k, len(levels)))
+    out[: min(k, len(tents))] = tents[:k]
+    return out
+
+
+def reference_silhouette(diagram: np.ndarray, levels: np.ndarray, power: float) -> np.ndarray:
+    out = np.zeros((len(levels), 3))
+    for dim in range(3):
+        rows = diagram[(diagram[:, 0] == dim) & np.isfinite(diagram[:, 2])]
+        weights = (rows[:, 2] - rows[:, 1]) ** power
+        weights[rows[:, 2] == rows[:, 1]] = 0.0
+        if weights.sum() > 0:
+            out[:, dim] = weights @ reference_tents(diagram, dim, levels) / weights.sum()
+    return out
+
+
+def test_landscape_and_silhouette_small() -> None:
+    land = pyztopo.persistence_landscape(A, 1, 0.0, 4.0, 5, layers=2)
+    assert land.shape == (2, 5)
+    assert land.tolist() == [[0, 0, 1, 0, 0], [0, 0, 0, 0, 0]]
+    # (m, 2) rows are read as pairs of `dim`.
+    np.testing.assert_array_equal(
+        pyztopo.persistence_landscape([[1.0, 3.0]], 1, 0.0, 4.0, 5, layers=2), land
+    )
+    sil = pyztopo.persistence_silhouette(A, 0.0, 4.0, 5)
+    assert sil.shape == (5, 3)
+    assert sil[:, 1].tolist() == [0, 0, 1, 0, 0]
+    assert (sil[:, 2] == 0).all()
+    empty = np.empty((0, 3))
+    assert (pyztopo.persistence_landscape(empty, 0, 0, 1, 3) == 0).all()
+    assert (pyztopo.persistence_silhouette(empty, 0, 1, 3) == 0).all()
+
+
+def test_landscape_and_silhouette_errors() -> None:
+    with pytest.raises(ValueError, match="layers"):
+        pyztopo.persistence_landscape(A, 1, 0, 1, 3, layers=0)
+    with pytest.raises(ValueError, match="n must be"):
+        pyztopo.persistence_landscape(A, 1, 0, 1, 0)
+    with pytest.raises(ValueError, match="dim"):
+        pyztopo.persistence_landscape(A, 256, 0, 1, 3)
+    with pytest.raises(ValueError, match="InvalidGrid"):
+        pyztopo.persistence_landscape(A, 1, 1, 0, 3)
+    with pytest.raises(ValueError, match="InvalidDiagram"):
+        pyztopo.persistence_landscape(np.array([[1, 2, 1]]), 1, 0, 1, 3)
+    for power in (-1.0, math.nan, math.inf):
+        with pytest.raises(ValueError, match="power"):
+            pyztopo.persistence_silhouette(A, 0, 1, 3, power=power)
+    with pytest.raises(ValueError, match="InvalidGrid"):
+        pyztopo.persistence_silhouette(A, 0, math.inf, 3)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_landscape_and_silhouette_match_reference(seed: int) -> None:
+    rng = np.random.default_rng(seed)
+    points = rng.uniform(0, 12, (150, 3))
+    diagram = pyztopo.alpha_persistence(points, rng.uniform(1, 2, 150))
+    lo, hi, n = -4.0, 6.0, 57
+    levels = np.linspace(lo, hi, n)
+    for dim in range(3):
+        for layers in (1, 3, 7):
+            got = pyztopo.persistence_landscape(diagram, dim, lo, hi, n, layers=layers)
+            ref = reference_landscape(diagram, dim, levels, layers)
+            np.testing.assert_allclose(got, ref, rtol=0, atol=1e-12)
+    for power in (0.0, 1.0, 2.5):
+        got = pyztopo.persistence_silhouette(diagram, lo, hi, n, power=power)
+        np.testing.assert_allclose(got, reference_silhouette(diagram, levels, power), atol=1e-12)
+
+
 def test_summary_statistics_small() -> None:
     h0, h1, h2 = pyztopo.summary_statistics(A)
     assert (h0.count, h0.essential) == (1, 1)
@@ -156,6 +234,26 @@ def test_persistence_image_matches_cli(cli: Path) -> None:
     image = pyztopo.persistence_image(_trp_pairs(), (-3.0, 3.0), (0.0, 4.0), 5, sigma=0.5)
     for d, row in enumerate(rows):
         np.testing.assert_allclose([float(x) for x in row[1:]], image[d].ravel(), rtol=0, atol=1e-9)
+
+
+@pytest.mark.cli
+def test_landscape_matches_cli(cli: Path) -> None:
+    rows = run_cli(cli, "--landscape", "-2:6:33", "--layers", "3", TRP_CAGE)
+    pairs = _trp_pairs()
+    for dim in range(3):
+        got = pyztopo.persistence_landscape(pairs, dim, -2.0, 6.0, 33, layers=3)
+        mine = [row for row in rows if int(row[0]) == dim]
+        assert len(mine) == 33
+        ref = np.array([[float(x) for x in row[3:]] for row in mine]).T
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-9)
+
+
+@pytest.mark.cli
+def test_silhouette_matches_cli(cli: Path) -> None:
+    rows = run_cli(cli, "--silhouette", "-2:6:33", "--power", "1.5", TRP_CAGE)
+    got = pyztopo.persistence_silhouette(_trp_pairs(), -2.0, 6.0, 33, power=1.5)
+    ref = np.array([[float(x) for x in row[2:]] for row in rows])
+    np.testing.assert_allclose(got, ref, rtol=0, atol=1e-9)
 
 
 @pytest.mark.cli

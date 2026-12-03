@@ -207,6 +207,94 @@ def persistence_image(
     return out
 
 
+def persistence_landscape(
+    diagram: Diagram, dim: int, lo: float, hi: float, n: int, layers: int = 5
+) -> NDArray[np.float64]:
+    """Persistence landscapes (Bubenik 2015) of the finite ``dim`` pairs.
+
+    Every finite pair is a tent ``max(0, min(t - birth, death - t))``;
+    landscape ``k`` at ``t`` is the ``(k + 1)``-th largest tent height there,
+    0 where fewer tents are alive. Essential classes have no tent. Sampled at
+    the ``n`` levels of :func:`betti_curve`. GUDHI's ``Landscape`` with
+    ``sample_range=[lo, hi]``, ``resolution=n`` and ``keep_endpoints=True``
+    returns these values times sqrt(2). This is the CLI's ``--landscape
+    LO:HI:N --layers K``.
+
+    Args:
+        diagram: (m, 3) rows, or (m, 2) rows of dimension ``dim``.
+        dim: Homology dimension.
+        lo, hi: First and last level.
+        n: Number of levels.
+        layers: Number of landscapes.
+
+    Returns:
+        (layers, n) array: ``out[k, i]`` is landscape ``k`` at level ``i``.
+    """
+    dim = _check_dim(dim)
+    if n < 1:
+        msg = f"n must be >= 1, got {n}"
+        raise ValueError(msg)
+    if layers < 1:
+        msg = f"layers must be >= 1, got {layers}"
+        raise ValueError(msg)
+    rows = _rows(diagram, dim, "diagram")
+    out = np.empty((layers, n), dtype=np.float64)
+    check(
+        get_lib().ztopo_landscape(
+            ptr("double*", rows),
+            rows.shape[0],
+            dim,
+            float(lo),
+            float(hi),
+            int(n),
+            int(layers),
+            ptr("double*", out),
+        ),
+        "persistence_landscape",
+    )
+    return out
+
+
+def persistence_silhouette(
+    diagram: Diagram, lo: float, hi: float, n: int, power: float = 1.0
+) -> NDArray[np.float64]:
+    """Persistence silhouettes (Chazal et al. 2014) of H0, H1 and H2.
+
+    Per dimension, the average of the tents of the finite pairs (see
+    :func:`persistence_landscape`) weighted by ``(death - birth) ** power``;
+    0 everywhere for a dimension without finite pairs. ``power = 0`` weights
+    all pairs alike, large powers approach the first landscape. Sampled at
+    the ``n`` levels of :func:`betti_curve`. GUDHI's ``Silhouette`` with
+    that weight and ``keep_endpoints=True`` returns these values times
+    sqrt(2). This is the CLI's ``--silhouette LO:HI:N --power P``.
+
+    Returns:
+        (n, 3) array: ``out[i, d]`` is the silhouette of dimension ``d`` at
+        level ``i``.
+    """
+    if n < 1:
+        msg = f"n must be >= 1, got {n}"
+        raise ValueError(msg)
+    if not (power >= 0.0 and np.isfinite(power)):
+        msg = f"power must be finite and >= 0, got {power}"
+        raise ValueError(msg)
+    rows = _rows(diagram, None, "diagram")
+    out = np.empty((n, 3), dtype=np.float64)
+    check(
+        get_lib().ztopo_silhouette(
+            ptr("double*", rows),
+            rows.shape[0],
+            float(lo),
+            float(hi),
+            int(n),
+            float(power),
+            ptr("double*", out),
+        ),
+        "persistence_silhouette",
+    )
+    return out
+
+
 @dataclass(frozen=True)
 class SummaryStatistics:
     """Summary of the pairs of one homology dimension."""
