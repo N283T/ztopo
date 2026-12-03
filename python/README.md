@@ -18,7 +18,7 @@ pyztopo.alpha_persistence(points, radii, coefficient=3)  # homology over Z/3
 pyztopo.bottleneck(pairs, other_pairs, dim=1)
 pyztopo.persistence_image(pairs, (-4.0, 10.0), (0.0, 10.0), resolution=20, sigma=0.5)
 pyztopo.persistence_landscape(pairs, 1, -2.0, 8.0, 41, layers=5)  # (layers, n)
-pyztopo.persistence_silhouette(pairs, -2.0, 8.0, 41, power=1.0)   # (n, 3)
+pyztopo.persistence_silhouette(pairs, -2.0, 8.0, 41, power=1.0)  # (n, 3)
 pyztopo.laplacian_summary(points, radii, [0.0, 2.0])  # (L0, L1, L2) per level
 pyztopo.union_of_balls(points, radii, probe=1.4).area  # SASA
 ```
@@ -55,6 +55,10 @@ Requires Zig 0.17.1 on `PATH` and [uv](https://docs.astral.sh/uv/).
 cd python
 uv sync --extra dev        # builds libztopo (ReleaseFast) and installs pyztopo
 uv run pytest
-uv run --with gudhi pytest # also run the GUDHI cross-checks
+uv run --with gudhi --with scikit-learn pytest # also run the GUDHI cross-checks
 ruff format . && ruff check --fix . && ty check
 ```
+
+The library is copied into the package when it is installed. After changing
+the Zig sources run `uv sync --reinstall-package pyztopo`; a library with
+another ABI version is refused at import.

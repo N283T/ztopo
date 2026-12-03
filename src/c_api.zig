@@ -55,6 +55,15 @@ export fn ztopo_version() callconv(.c) [*:0]const u8 {
     return version;
 }
 
+/// Bumped whenever an exported signature or struct layout changes. The
+/// Python package refuses a library whose number differs from its own, since
+/// calling through mismatched declarations crashes.
+pub const abi_version: u32 = 2;
+
+export fn ztopo_abi_version() callconv(.c) u32 {
+    return abi_version;
+}
+
 fn invalid(comptime name: [:0]const u8) c_int {
     last_error = name;
     return ZTOPO_ERROR_INVALID_INPUT;

@@ -21,6 +21,7 @@ _CDEF = """
     #define ZTOPO_ERROR_FAILED -5
 
     const char* ztopo_version(void);
+    uint32_t ztopo_abi_version(void);
     const char* ztopo_last_error(void);
 
     typedef struct {
@@ -118,6 +119,9 @@ _ffi.cdef(_CDEF)
 
 _lib: Any = None
 
+# Must equal `abi_version` in src/c_api.zig.
+_ABI_VERSION = 2
+
 
 def _library_name() -> str:
     if sys.platform == "darwin":
@@ -144,7 +148,7 @@ def _load_library() -> Any:
         raise FileNotFoundError(msg)
 
     try:
-        _lib = _ffi.dlopen(str(lib_path))
+        lib = _ffi.dlopen(str(lib_path))
     except OSError as e:
         msg = (
             f"Failed to load shared library at {lib_path}: {e}. "
@@ -152,6 +156,20 @@ def _load_library() -> Any:
             "'zig build -Doptimize=ReleaseFast'."
         )
         raise OSError(msg) from e
+
+    # A library built from other sources has other signatures, and calling
+    # through the wrong ones crashes the interpreter.
+    try:
+        found = int(lib.ztopo_abi_version())
+    except AttributeError:
+        found = None
+    if found != _ABI_VERSION:
+        msg = (
+            f"{lib_path} has ABI version {found}, but this pyztopo needs {_ABI_VERSION}. "
+            "Rebuild it, for example with 'uv sync --reinstall-package pyztopo'."
+        )
+        raise ImportError(msg)
+    _lib = lib
     return _lib
 
 
