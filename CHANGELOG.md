@@ -68,6 +68,10 @@
 - Persistent homology over Z/p (`persistence.Options.coefficient`, `--coeff`),
   checked against GUDHI's `homology_coeff_field` (`scripts/compare_coeff.py`).
   Representative cycles stay Z/2 only.
+- C API (`src/c_api.zig`, shared library `libztopo`) and the `pyztopo` Python
+  package (`python/`): alpha and Rips persistence, diagram distances,
+  vectorisations, union-of-balls measures and structure reading on numpy
+  arrays.
 
 ### Changed
 

@@ -151,6 +151,19 @@ Input is PDB or mmCIF (optionally gzipped), or a `.xyzr` text file with
 `x y z radius` per line. Run `ztopo --help` for the other selection options
 (model, hydrogens, HETATM, water, altloc) and `--probe`.
 
+## Python
+
+`python/` holds `pyztopo`, cffi bindings over the `libztopo` shared library:
+
+```python
+import pyztopo
+
+points, radii, atoms = pyztopo.read_structure("structure.cif.gz")
+pairs = pyztopo.alpha_persistence(points, radii)  # (m, 3): dim, birth, death
+```
+
+See [python/README.md](python/README.md) for building and the API.
+
 ## Scope
 
 Done:
@@ -167,6 +180,7 @@ Done:
 - Atom selection by name, element and chain; summary statistics, Betti
   curves, persistence landscapes, silhouettes and images of the diagram
 - Trajectory input (XTC, TRR, DCD, NetCDF) and JSON output in the CLI
+- C API and Python bindings (`pyztopo`)
 
 Planned:
 
