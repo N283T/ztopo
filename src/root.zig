@@ -12,6 +12,7 @@ pub const cycles = @import("cycles.zig");
 pub const measure = @import("measure.zig");
 pub const vectorize = @import("vectorize.zig");
 pub const laplacian = @import("laplacian.zig");
+pub const distance = @import("distance.zig");
 
 pub const Vec3 = regular.Vec3;
 pub const Analysis = pipeline.Analysis;
