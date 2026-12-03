@@ -42,6 +42,10 @@
   Laplacians above the dense limit report everything but `min` and `median`.
 - `--image` and `--sigma`: persistence images per dimension
   (`vectorize.persistenceImage`), matching GUDHI's `PersistenceImage`.
+- `distance` module: exact bottleneck and q-Wasserstein distances and the
+  sliced Wasserstein distance between persistence diagrams.
+- `--distance`: distances between each input's diagram and a reference
+  structure's.
 - Inputs of fewer than five points and points that are exactly coplanar or
   collinear are triangulated in their affine hull (`Triangulation.dim`,
   `Triangulation.cells()`, `alpha.buildCells`) instead of being rejected.

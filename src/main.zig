@@ -39,6 +39,10 @@ const usage_text =
     \\                          samples over births BLO..BHI and persistence
     \\                          0..PMAX, one row per dimension
     \\  --sigma <S>             Width of the Gaussians of --image [1]
+    \\  --distance <REF>        Report distances between the diagram of each input
+    \\                          and that of the structure REF, per dimension:
+    \\                          bottleneck, 1-Wasserstein and sliced Wasserstein
+    \\                          over the pairs kept by --min-persistence
     \\  --grid-scale <alpha|radius>  Unit of the grids and --sigma: alpha (A^2) or
     \\                          the signed radius sqrt(|alpha|) in A [alpha]
     \\  --atoms <NAMES>         Keep only atoms with these names, e.g. CA or N,CA,C
@@ -78,6 +82,9 @@ const Config = struct {
     stats: bool = false,
     image: ?ztopo.vectorize.ImageGrid = null,
     sigma: f64 = 1.0,
+    distance: ?[]const u8 = null,
+    /// Diagram of the `distance` structure, computed once per run.
+    reference: []const ztopo.persistence.Pair = &.{},
     cycles: bool = false,
     laplacian: ?ztopo.vectorize.Grid = null,
     persistent: bool = false,
@@ -224,6 +231,8 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
         } else if (eql(u8, a, "--image")) {
             const v = nextValue(args, &i);
             config.image = parseImage(v) orelse fail("invalid --image, expected BLO:BHI:PMAX:N: {s}", .{v});
+        } else if (eql(u8, a, "--distance")) {
+            config.distance = nextValue(args, &i);
         } else if (eql(u8, a, "--sigma")) {
             config.sigma = parseFloat(a, nextValue(args, &i));
             if (!(config.sigma > 0.0)) fail("--sigma must be positive", .{});
@@ -260,8 +269,8 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
             config.paths.append(arena, a) catch fail("out of memory", .{});
         }
     }
-    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles) + @intFromBool(config.laplacian != null) + @intFromBool(config.image != null);
-    if (modes > 1) fail("--voids, --cycles, --betti-curve, --image, --laplacian and --stats are exclusive", .{});
+    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles) + @intFromBool(config.laplacian != null) + @intFromBool(config.image != null) + @intFromBool(config.distance != null);
+    if (modes > 1) fail("--voids, --cycles, --betti-curve, --image, --distance, --laplacian and --stats are exclusive", .{});
     if (config.image) |*image| image.sigma = config.sigma;
     if (config.persistent and config.laplacian == null) fail("--persistent needs --laplacian", .{});
     if (config.cycles and config.dim == 0) fail("--cycles needs --dim 1 or 2", .{});
@@ -492,6 +501,61 @@ fn writeImage(
         for (image) |v| {
             try w.writeByte('\t');
             try w.printFloat(v, prec);
+        }
+        try w.writeByte('\n');
+    }
+}
+
+/// The finite and essential pairs that pass --min-persistence.
+fn keptPairs(allocator: std.mem.Allocator, pairs: []const ztopo.persistence.Pair, min_persistence: f64) ![]ztopo.persistence.Pair {
+    var kept: std.ArrayList(ztopo.persistence.Pair) = .empty;
+    errdefer kept.deinit(allocator);
+    for (pairs) |p| {
+        if (p.death - p.birth > min_persistence) try kept.append(allocator, p);
+    }
+    return kept.toOwnedSlice(allocator);
+}
+
+/// Directions of the sliced Wasserstein distance.
+const sliced_directions = 64;
+
+/// One row per dimension: distances between this diagram and the
+/// reference, in alpha units. The exact Wasserstein distance is cubic and
+/// is written as `-` above its size limit.
+fn writeDistance(
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    pairs: []const ztopo.persistence.Pair,
+    config: Config,
+) !void {
+    const dist = ztopo.distance;
+    const mine = try keptPairs(allocator, pairs, config.min_persistence);
+    defer allocator.free(mine);
+    const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+    try w.writeAll("dim\tpairs\tref_pairs\tbottleneck\twasserstein\tsliced_wasserstein\n");
+    for (0..3) |k| {
+        if (config.dim) |d| {
+            if (k != d) continue;
+        }
+        const dim: u8 = @intCast(k);
+        var counts: [2]usize = .{ 0, 0 };
+        for (mine) |p| counts[0] += @intFromBool(p.dim == dim);
+        for (config.reference) |p| counts[1] += @intFromBool(p.dim == dim);
+        try w.print("{d}\t{d}\t{d}", .{ k, counts[0], counts[1] });
+        const exact: ?f64 = dist.wasserstein(allocator, mine, config.reference, dim, 1.0) catch |err| switch (err) {
+            error.TooLarge => null,
+            else => |e| return e,
+        };
+        const values = [_]?f64{
+            try dist.bottleneck(allocator, mine, config.reference, dim),
+            exact,
+            try dist.slicedWasserstein(allocator, mine, config.reference, dim, sliced_directions),
+        };
+        for (values) |value| {
+            try w.writeByte('\t');
+            if (value) |x| {
+                if (std.math.isInf(x)) try w.writeAll("inf") else try w.printFloat(x, prec);
+            } else try w.writeByte('-');
         }
         try w.writeByte('\n');
     }
@@ -751,6 +815,8 @@ fn analyze(
         try writeStats(w, analysis.homology.pairs, config);
     } else if (config.image) |grid| {
         try writeImage(allocator, w, analysis.homology.pairs, grid, config);
+    } else if (config.distance != null) {
+        try writeDistance(allocator, w, analysis.homology.pairs, config);
     } else if (config.laplacian) |grid| {
         try writeLaplacian(allocator, w, log, path, analysis.filtration.simplices, analysis.homology.pairs, grid, config);
     } else if (config.cycles) {
@@ -802,7 +868,7 @@ fn analyze(
             try log.print("voids reported: {d}\n", .{n_voids});
         } else if (config.betti_curve) |grid| {
             try log.print("levels reported: {d}\n", .{grid.n});
-        } else if (config.stats or config.laplacian != null or config.image != null) {
+        } else if (config.stats or config.laplacian != null or config.image != null or config.distance != null) {
             // The table is the report.
         } else {
             try log.print("pairs reported: H0={d} H1={d} H2={d}\n", .{ reported[0], reported[1], reported[2] });
@@ -824,6 +890,20 @@ fn analyze(
             .{ path, r.non_manifold_faces, r.overlapping_pairs, r.irregular_faces, r.worst_excess },
         );
     }
+}
+
+/// Diagram of the --distance reference, filtered like the inputs. Lives in
+/// `arena`; exits with a message when the reference cannot be analysed.
+fn referencePairs(arena: std.mem.Allocator, io: std.Io, path: []const u8, config: Config) ![]const ztopo.persistence.Pair {
+    var loaded = load(arena, io, path, config.input) catch |err|
+        fail("cannot read {s}: {s}", .{ path, @errorName(err) });
+    try loaded.restrict(arena, config.select, config.radius);
+    if (loaded.atoms.len == 0) fail("{s}: no atoms selected", .{path});
+    const points = try arena.alloc(ztopo.Vec3, loaded.atoms.len);
+    for (loaded.atoms, points) |a, *p| p.* = a.pos;
+    const analysis = ztopo.pipeline.analyzeWith(arena, points, loaded.radii, config.probe, .{}) catch |err|
+        fail("{s}: analysis failed: {s}", .{ path, @errorName(err) });
+    return keptPairs(arena, analysis.homology.pairs, config.min_persistence);
 }
 
 const Outcome = struct {
@@ -982,6 +1062,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print(usage_text, .{build_options.version});
             std.process.exit(2);
         }
+        if (config.distance) |reference| config.reference = try referencePairs(arena, init.io, reference, config);
     }
     switch (action) {
         .run => if (config.paths.items.len == 1) {

@@ -72,6 +72,17 @@ plane, weighted by their persistence and sampled on an N x N grid over births
 `BLO..BHI` and persistence `0..PMAX`. The values are those of GUDHI's
 `PersistenceImage` with `weight = persistence` (`scripts/compare_image.py`).
 
+`--distance REF` compares the diagram of each input with that of the
+structure `REF`, per dimension: the bottleneck distance, the 1-Wasserstein
+distance and the sliced Wasserstein distance (L-infinity ground metric, alpha
+units, pairs kept by `--min-persistence`). The exact Wasserstein distance is
+cubic and is written as `-` above 4000 points; essential classes are matched
+among themselves. The values agree with GUDHI (`scripts/compare_distance.py`).
+
+```bash
+ztopo --atoms CA --radius 0 --distance reference.pdb models/*.pdb
+```
+
 `--atoms`, `--elements` and `--chains` restrict the atoms, and `--radius`
 replaces the van der Waals radii. The unweighted alpha complex of the C-alpha
 trace, as used by many point-cloud methods, is:
