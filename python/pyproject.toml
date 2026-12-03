@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pyztopo"
+version = "0.0.1"
+description = "Weighted alpha complexes and persistent homology for biomolecular structures, powered by Zig"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Tsubasa Nagae" }]
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = ["numpy>=1.24", "cffi>=1.15"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.5", "ty>=0.0.1a0", "hatchling"]
+
+[project.urls]
+Repository = "https://github.com/N283T/ztopo"
+Issues = "https://github.com/N283T/ztopo/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pyztopo"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["README.md", "hatch_build.py", "pyproject.toml", "pyztopo/**", "tests/**"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"../build.zig" = "build.zig"
+"../build.zig.zon" = "build.zig.zon"
+"../src" = "src"
+"../LICENSE" = "LICENSE"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "gudhi: cross-checks against GUDHI (skipped when gudhi is not installed)",
+    "cli: comparisons with the ztopo CLI (skipped when the binary is missing)",
+]

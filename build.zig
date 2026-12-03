@@ -22,6 +22,24 @@ pub fn build(b: *std.Build) void {
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
+    const options_mod = options.createModule();
+
+    // Shared library with the C API, loaded by the Python bindings (python/).
+    const lib = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "ztopo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "ztopo", .module = mod },
+                .{ .name = "build_options", .module = options_mod },
+            },
+        }),
+    });
+    b.installArtifact(lib);
 
     const exe = b.addExecutable(.{
         .name = "ztopo",
@@ -32,7 +50,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "ztopo", .module = mod },
                 .{ .name = "ztraj-io", .module = ztraj_io },
-                .{ .name = "build_options", .module = options.createModule() },
+                .{ .name = "build_options", .module = options_mod },
             },
         }),
     });
@@ -46,7 +64,9 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = mod });
     const exe_tests = b.addTest(.{ .root_module = exe.root_module });
+    const lib_tests = b.addTest(.{ .root_module = lib.root_module });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+    test_step.dependOn(&b.addRunArtifact(lib_tests).step);
 }
