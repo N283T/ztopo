@@ -28,8 +28,9 @@
 //!
 //! `sparseSummary` covers `L_k(a)` at any size: it keeps `L_k` as a sparse
 //! matrix and returns only what is exact or reliable from it (the moments
-//! from its trace and Frobenius norm, the largest eigenvalue by Lanczos),
-//! taking the Betti number from the caller.
+//! from its trace and Frobenius norm, the largest and the smallest non-zero
+//! eigenvalue by Lanczos, the latter also from `smallestNonzero`), taking
+//! the Betti number from the caller.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -461,12 +462,37 @@ pub const SparseError = Error || error{
 /// - `max` is the largest eigenvalue from thick-restart Lanczos with full
 ///   reorthogonalisation, to a residual of `lanczos_tol` relative to it;
 ///   `error.NoConvergence` if that is not reached.
-/// - `min` and `median` are NaN: they would need the bottom or the middle of
-///   the spectrum, which Lanczos does not give at this scale.
+/// - `min` is the smallest non-zero eigenvalue (see `smallestNonzero`), or
+///   NaN if that does not converge within `SparseOptions.min_max_products`
+///   products with the matrix (or is not asked for). Its checks of `zeros`
+///   apply: `error.InvalidZeros` if they fail.
+/// - `median` is NaN: it would need the middle of the spectrum, which
+///   Lanczos does not give at this scale.
 ///
 /// With no k-simplices, or `nonzero == 0`, the result is the one of
 /// `summarize` (`Summary{ .zeros = zeros }`).
 pub fn sparseSummary(allocator: Allocator, simplices: []const Simplex, k: u8, level: f64, zeros: usize) SparseError!Summary {
+    return sparseSummaryWith(allocator, simplices, k, level, zeros, .{});
+}
+
+pub const SparseOptions = struct {
+    /// Compute `min`; it usually costs far more than the rest of the
+    /// summary (hundreds to thousands of products with `L_k` instead of
+    /// tens). When false, `min` is NaN.
+    min: bool = true,
+    /// Products with `L_k` allowed for `min` before it gives up (NaN).
+    min_max_products: usize = min_lanczos_max_products,
+};
+
+/// `sparseSummary` with options.
+pub fn sparseSummaryWith(
+    allocator: Allocator,
+    simplices: []const Simplex,
+    k: u8,
+    level: f64,
+    zeros: usize,
+    options: SparseOptions,
+) SparseError!Summary {
     var m = try sparseHodge(allocator, simplices, k, level);
     defer m.deinit(allocator);
     if (zeros > m.n) return error.InvalidZeros;
@@ -486,17 +512,52 @@ pub fn sparseSummary(allocator: Allocator, simplices: []const Simplex, k: u8, le
     const nz: i128 = @intCast(nonzero);
     const spread = @max(nz * @as(i128, frob) - @as(i128, trace) * @as(i128, trace), 0);
     const nzf: f64 = @floatFromInt(nonzero);
+    const max = try largestEigenvalue(allocator, m);
+    const min = if (!options.min) std.math.nan(f64) else smallestNonzeroEigenvalue(allocator, m, k, zeros, max, options.min_max_products) catch |err| switch (err) {
+        error.NoConvergence => std.math.nan(f64),
+        else => |e| return e,
+    };
 
     return .{
         .zeros = @intCast(zeros),
         .nonzero = @intCast(nonzero),
-        .min = std.math.nan(f64),
-        .max = try largestEigenvalue(allocator, m),
+        .min = min,
+        .max = max,
         .mean = @as(f64, @floatFromInt(trace)) / nzf,
         .std = @sqrt(@as(f64, @floatFromInt(spread))) / nzf,
         .median = std.math.nan(f64),
         .sum_squares = @floatFromInt(frob),
     };
+}
+
+/// Smallest non-zero eigenvalue of `L_k(level)`, the spectral gap above the
+/// harmonic forms; null when every eigenvalue is zero (or there are no
+/// k-simplices). `zeros` is the Betti number `b_k` of `K_level`, as for
+/// `sparseSummary`.
+///
+/// "Non-zero" means above `default_zero_tol * max(1, lambda_max)`, as in
+/// `summarize`. The value comes from thick-restart Lanczos on `L_k` itself
+/// with a start vector in its range, and is the Rayleigh quotient of a
+/// vector whose residual `||L u - theta u||` is at most `min_lanczos_tol`
+/// times theta plus `min_lanczos_floor` times lambda_max, checked with an
+/// explicit product: there is an eigenvalue within that distance, and
+/// theta is no smaller than the smallest non-zero eigenvalue up to
+/// rounding. See `smallestNonzeroEigenvalue` for how the kernel is kept out
+/// and for what is not certified.
+///
+/// Errors: `error.NoConvergence` when the residual is not reached within
+/// `min_lanczos_max_products` products; `error.InvalidZeros` when `zeros`
+/// exceeds the number of k-simplices or contradicts the matrix (for
+/// `k = 0` it must equal the number of connected components; for any `k`,
+/// more than `zeros` Ritz values at or below the zero threshold prove that
+/// many eigenvalues there).
+pub fn smallestNonzero(allocator: Allocator, simplices: []const Simplex, k: u8, level: f64, zeros: usize) SparseError!?f64 {
+    var m = try sparseHodge(allocator, simplices, k, level);
+    defer m.deinit(allocator);
+    if (zeros > m.n) return error.InvalidZeros;
+    if (zeros == m.n) return null;
+    const max = try largestEigenvalue(allocator, m);
+    return try smallestNonzeroEigenvalue(allocator, m, k, zeros, max, min_lanczos_max_products);
 }
 
 /// Symmetric sparse matrix with small integer entries (a Hodge Laplacian):
@@ -823,6 +884,286 @@ fn largestEigenvalue(allocator: Allocator, a: Sparse) (Allocator.Error || error{
     }
 }
 
+/// Krylov basis size of `smallestNonzeroEigenvalue`: the basis takes
+/// `(min_lanczos_basis + 1) * n` doubles.
+pub const min_lanczos_basis: usize = 64;
+/// Ritz vectors above the zero threshold kept at a thick restart (those at
+/// or below it are kept as well).
+pub const min_lanczos_keep: usize = 24;
+/// Products with the matrix before `error.NoConvergence`.
+pub const min_lanczos_max_products: usize = 100_000;
+/// Residual `||A u - theta u||` of the smallest non-zero Ritz pair, relative
+/// to theta, at which it is accepted (checked with an explicit product),
+/// plus `min_lanczos_floor * lambda_max`: a computed residual does not go
+/// much below `1e-15 * lambda_max`, the accuracy of any double precision
+/// eigensolver (the dense one included) for small eigenvalues. The error
+/// of the result is at most that residual, and in practice about its
+/// square over the gap to the next eigenvalue.
+pub const min_lanczos_tol: f64 = 1e-9;
+/// See `min_lanczos_tol`: 64 times the machine epsilon.
+pub const min_lanczos_floor: f64 = 64.0 * std.math.floatEps(f64);
+
+/// Connected components of the graph of a graph Laplacian (`k = 0`), whose
+/// indicator vectors span its kernel.
+const Components = struct {
+    label: []u32,
+    size: []f64,
+    sum: []f64,
+
+    fn init(allocator: Allocator, a: Sparse) Allocator.Error!Components {
+        const parent = try allocator.alloc(u32, a.n);
+        defer allocator.free(parent);
+        for (parent, 0..) |*p, i| p.* = @intCast(i);
+        const uf: UnionFind = .{ .parent = parent };
+        for (0..a.n) |i| {
+            for (a.cols[a.row_start[i]..a.row_start[i + 1]]) |j| uf.unite(@intCast(i), j);
+        }
+        const label = try allocator.alloc(u32, a.n);
+        errdefer allocator.free(label);
+        // Roots are the smallest member, so they come first in their
+        // component and labels can be assigned in one pass.
+        var count: u32 = 0;
+        for (0..a.n) |i| {
+            const r = uf.find(@intCast(i));
+            if (r == i) {
+                label[i] = count;
+                count += 1;
+            } else {
+                label[i] = label[r];
+            }
+        }
+        const size = try allocator.alloc(f64, count);
+        errdefer allocator.free(size);
+        @memset(size, 0.0);
+        for (label) |c| size[c] += 1.0;
+        const sum = try allocator.alloc(f64, count);
+        return .{ .label = label, .size = size, .sum = sum };
+    }
+
+    fn deinit(self: *Components, allocator: Allocator) void {
+        allocator.free(self.label);
+        allocator.free(self.size);
+        allocator.free(self.sum);
+        self.* = undefined;
+    }
+
+    /// Orthogonal projection of `v` onto the complement of the kernel:
+    /// subtract the mean over each component.
+    fn project(self: Components, v: []f64) void {
+        @memset(self.sum, 0.0);
+        for (v, self.label) |x, c| self.sum[c] += x;
+        for (self.sum, self.size) |*s, z| s.* /= z;
+        for (v, self.label) |*x, c| x.* -= self.sum[c];
+    }
+};
+
+/// Smallest eigenvalue above `default_zero_tol * max(1, lambda_max)` of the
+/// Hodge Laplacian `a`, whose kernel has dimension `zeros < a.n`, by
+/// thick-restart Lanczos with full reorthogonalisation.
+///
+/// The kernel is kept out of the Krylov space rather than computed:
+///
+/// - For `k = 0` it is spanned by the indicator vectors of the connected
+///   components, which are projected out of the start vector and of every
+///   product, so it never enters. Their number must equal `zeros`.
+/// - For `k > 0` the harmonic forms are not known explicitly. The start
+///   vector `A r` (random `r`) lies in the range of `A`, which `A` maps to
+///   itself, so in exact arithmetic so does the whole Krylov space. Rounding
+///   adds kernel components of relative size about 1e-16 per step, and
+///   Lanczos amplifies them (0 lies below the rest of the spectrum), so over
+///   long runs kernel directions do enter the basis. Rayleigh-Ritz then
+///   shows them as Ritz values at or below the zero threshold; they are
+///   skipped when picking the target and kept through restarts, so later
+///   vectors stay orthogonal to them. By Cauchy interlacing, `p` Ritz values
+///   at or below the threshold prove `p` eigenvalues there, so `p > zeros`
+///   is `error.InvalidZeros`.
+///
+/// The target Ritz pair is accepted when its estimated residual meets
+/// `min_lanczos_tol` (plus the rounding floor), and then only if the
+/// residual of the explicitly formed Ritz vector `u` does too; the result
+/// is the Rayleigh quotient of `u`. A small residual also bounds the kernel
+/// content of `u` (the kernel part contributes `theta` times its norm to
+/// the residual), so theta is an upper bound on the smallest non-zero
+/// eigenvalue up to rounding.
+///
+/// Not certified: that no non-zero eigenvalue lies below the accepted one.
+/// Lanczos finds the bottom of the spectrum first unless the start vector
+/// is (numerically) orthogonal to its eigenvectors; the start vector is
+/// pseudo-random, so this would be a coincidence. A multiple eigenvalue is
+/// found once, which does not affect the value.
+fn smallestNonzeroEigenvalue(
+    allocator: Allocator,
+    a: Sparse,
+    k: u8,
+    zeros: usize,
+    lambda_max: f64,
+    max_products: usize,
+) (Allocator.Error || error{ NoConvergence, InvalidZeros })!f64 {
+    const n = a.n;
+    std.debug.assert(zeros < n);
+    const cut = default_zero_tol * @max(lambda_max, 1.0);
+    const floor = min_lanczos_floor * lambda_max;
+
+    var comps: ?Components = null;
+    defer if (comps) |*c| c.deinit(allocator);
+    if (k == 0) {
+        comps = try Components.init(allocator, a);
+        if (comps.?.size.len != zeros) return error.InvalidZeros;
+    }
+
+    const m: usize = @min(min_lanczos_basis, n);
+    const basis = try allocator.alloc(f64, (m + 1) * n);
+    defer allocator.free(basis);
+    const w = try allocator.alloc(f64, n);
+    defer allocator.free(w);
+    const u = try allocator.alloc(f64, n);
+    defer allocator.free(u);
+    const au = try allocator.alloc(f64, n);
+    defer allocator.free(au);
+    const h = try allocator.alloc(f64, m * m);
+    defer allocator.free(h);
+    const t = try allocator.alloc(f64, m * m);
+    defer allocator.free(t);
+    const y = try allocator.alloc(f64, m * m);
+    defer allocator.free(y);
+    var coef: [min_lanczos_basis]f64 = undefined;
+    var order: [min_lanczos_basis]usize = undefined;
+    var ritz: [min_lanczos_basis]f64 = undefined;
+
+    // Start vector: pseudo-random, then moved into the range of `a`.
+    const v0 = basis[0..n];
+    var state: u64 = 0x2545f4914f6cdd1d;
+    for (u) |*x| {
+        state = state *% 6364136223846793005 +% 1442695040888963407;
+        x.* = @as(f64, @floatFromInt(state >> 11)) / @as(f64, 1 << 53) - 0.5;
+    }
+    if (comps) |c| {
+        @memcpy(v0, u);
+        c.project(v0);
+    } else {
+        a.multiply(u, v0);
+    }
+    const norm0 = @sqrt(dot(v0, v0));
+    // Only a zero matrix maps a random vector to zero, and then every
+    // eigenvalue is zero.
+    if (norm0 == 0.0) return error.InvalidZeros;
+    scaleBy(1.0 / norm0, v0);
+
+    const breakdown = 1e-12 * a.gershgorin();
+    @memset(h, 0.0);
+    var j: usize = 0;
+    var products: usize = 0;
+    // Index of the first vector after the kept Ritz vectors.
+    var restarted: usize = 0;
+    while (true) {
+        a.multiply(basis[j * n ..][0..n], w);
+        products += 1;
+        // The three-term recurrence (after a restart: the arrowhead row of
+        // `h`) names the vectors `w` has large components on; they go
+        // first. Then full Gram-Schmidt against the basis, repeated while
+        // it still cancels much of `w` (Daniel, Gragg, Kaufman, Stewart
+        // 1976); usually one pass only removes rounding.
+        @memset(coef[0 .. j + 1], 0.0);
+        for ((if (j > restarted) j - 1 else 0)..j + 1) |i| {
+            const v = basis[i * n ..][0..n];
+            const c = dot(w, v);
+            axpy(-c, v, w);
+            coef[i] += c;
+        }
+        var before = @sqrt(dot(w, w));
+        var beta: f64 = 0.0;
+        for (0..3) |_| {
+            for (0..j + 1) |i| {
+                const v = basis[i * n ..][0..n];
+                const c = dot(w, v);
+                axpy(-c, v, w);
+                coef[i] += c;
+            }
+            beta = @sqrt(dot(w, w));
+            if (beta > 0.7 * before) break;
+            before = beta;
+        }
+        // The projection's rounding has no kernel component left to
+        // amplify once it comes last.
+        if (comps) |c| {
+            c.project(w);
+            beta = @sqrt(dot(w, w));
+        }
+        for (0..j + 1) |i| {
+            h[i * m + j] = coef[i];
+            h[j * m + i] = coef[i];
+        }
+        j += 1;
+        const invariant = beta <= breakdown or j == n;
+
+        if (j < m and !invariant) {
+            const next = basis[j * n ..][0..n];
+            @memcpy(next, w);
+            scaleBy(1.0 / beta, next);
+            continue;
+        }
+
+        for (0..j) |r| @memcpy(t[r * j ..][0..j], h[r * m ..][0..j]);
+        try jacobiEigen(t[0 .. j * j], y[0 .. j * j], j);
+        for (0..j) |i| {
+            ritz[i] = t[i * j + i];
+            order[i] = i;
+        }
+        std.sort.pdq(usize, order[0..j], @as([]const f64, ritz[0..j]), struct {
+            fn asc(r: []const f64, p: usize, q: usize) bool {
+                return r[p] < r[q];
+            }
+        }.asc);
+        var p: usize = 0;
+        while (p < j and ritz[order[p]] <= cut) p += 1;
+        if (p > zeros) return error.InvalidZeros;
+        if (p == j) return error.NoConvergence;
+
+        const target = order[p];
+        const theta = ritz[target];
+        const estimate = if (invariant) 0.0 else beta * @abs(y[(j - 1) * j + target]);
+        if (estimate <= min_lanczos_tol * theta + floor) {
+            // u = V y_target, then its explicit residual.
+            @memset(u, 0.0);
+            for (0..j) |l| axpy(y[l * j + target], basis[l * n ..][0..n], u);
+            const scale = 1.0 / @sqrt(dot(u, u));
+            scaleBy(scale, u);
+            a.multiply(u, au);
+            products += 1;
+            const rq = dot(u, au);
+            axpy(-rq, u, au);
+            const residual = @sqrt(dot(au, au));
+            if (rq > cut and residual <= min_lanczos_tol * rq + floor) return rq;
+        }
+        if (invariant or products >= max_products) return error.NoConvergence;
+        if (p + 2 > m - 1) return error.NoConvergence;
+        const keep = @min(p + min_lanczos_keep, m - 2);
+
+        // Basis <- the lowest Ritz vectors, then the residual direction.
+        for (0..n) |r| {
+            var row: [min_lanczos_basis]f64 = undefined;
+            for (0..keep) |i| {
+                var s: f64 = 0.0;
+                for (0..j) |l| s += basis[l * n + r] * y[l * j + order[i]];
+                row[i] = s;
+            }
+            for (0..keep) |i| basis[i * n + r] = row[i];
+        }
+        const next = basis[keep * n ..][0..n];
+        @memcpy(next, w);
+        scaleBy(1.0 / beta, next);
+        @memset(h, 0.0);
+        for (0..keep) |i| {
+            h[i * m + i] = ritz[order[i]];
+            const c = beta * y[(j - 1) * j + order[i]];
+            h[i * m + keep] = c;
+            h[keep * m + i] = c;
+        }
+        j = keep;
+        restarted = keep;
+    }
+}
+
 fn scaleBy(alpha: f64, x: []f64) void {
     for (x) |*v| v.* *= alpha;
 }
@@ -830,7 +1171,7 @@ fn scaleBy(alpha: f64, x: []f64) void {
 /// Eigen-decomposition of the symmetric `m x m` row-major `a` by cyclic
 /// Jacobi rotations: on return the eigenvalues are on the diagonal of `a`
 /// and the eigenvectors in the columns of `v`. Only used on the small
-/// projected matrices of `largestEigenvalue`, where it is simpler than
+/// projected matrices of the Lanczos solvers, where it is simpler than
 /// tridiagonal QL with eigenvectors and accurate to rounding.
 fn jacobiEigen(a: []f64, v: []f64, m: usize) error{NoConvergence}!void {
     @memset(v, 0.0);
@@ -1597,9 +1938,9 @@ fn expectSparseMatchesDense(simplices: []const Simplex, k: u8, level: f64, zeros
     }
     try testing.expectEqual(dense.zeros, sparse.zeros);
     try testing.expectEqual(dense.nonzero, sparse.nonzero);
-    try testing.expect(std.math.isNan(sparse.min));
     try testing.expect(std.math.isNan(sparse.median));
     const tol = 1e-9;
+    try testing.expectApproxEqRel(dense.min, sparse.min, 1e-8);
     try testing.expectApproxEqRel(dense.max, sparse.max, tol);
     try testing.expectApproxEqRel(dense.mean, sparse.mean, tol);
     try testing.expectApproxEqRel(dense.sum_squares, sparse.sum_squares, tol);
@@ -1691,6 +2032,7 @@ test "sparse summary: complexes beyond the dense limit" {
 
     for ([_]f64{ 1.0, std.math.inf(f64) }) |level| {
         const b = an.betti(level);
+        var mins: [3]f64 = undefined;
         for (0..3) |kk| {
             const k: u8 = @intCast(kk);
             var m = try sparseHodge(allocator, simplices, k, level);
@@ -1698,7 +2040,8 @@ test "sparse summary: complexes beyond the dense limit" {
             try testing.expect(m.n > max_dimension);
             try testing.expectError(error.TooLarge, spectrum(allocator, simplices, k, level));
 
-            const s = try sparseSummary(allocator, simplices, k, level, b[k]);
+            // `min` only at one level: Debug builds are slow at it.
+            const s = try sparseSummaryWith(allocator, simplices, k, level, b[k], .{ .min = level == 1.0 });
             try testing.expectEqual(m.n, @as(usize, s.zeros) + s.nonzero);
             try testing.expect(s.mean > 0.0);
             try testing.expect(s.max >= s.mean);
@@ -1707,6 +2050,160 @@ test "sparse summary: complexes beyond the dense limit" {
             var largest_diag: u32 = 0;
             for (m.diag) |d| largest_diag = @max(largest_diag, d);
             try testing.expect(s.max >= @as(f64, @floatFromInt(largest_diag)) * (1.0 - 1e-12));
+            mins[k] = s.min;
+            if (level != 1.0) {
+                try testing.expect(std.math.isNan(s.min));
+                continue;
+            }
+            try testing.expect(s.min > 0.0 and s.min <= s.mean);
+        }
+        if (level != 1.0) continue;
+        // Hodge decomposition: the non-zero spectrum of L_k is the union of
+        // those of B_k^T B_k and B_{k+1} B_{k+1}^T, and the first equals
+        // the one of B_k B_k^T, part of L_{k-1}. So min L1 <= min L0, and
+        // where they differ min L1 comes from B_2 B_2^T, part of L2:
+        // min L2 <= min L1.
+        const tol = 1e-8;
+        try testing.expect(mins[1] <= mins[0] * (1.0 + tol));
+        if (mins[1] < mins[0] * (1.0 - tol)) try testing.expect(mins[2] <= mins[1] * (1.0 + tol));
+    }
+}
+
+/// Closure of `tops` (vertex lists, ascending), with value = dimension, in
+/// filtration order. Caller frees.
+fn closure(allocator: Allocator, tops: []const []const u32) ![]Simplex {
+    var seen: std.AutoHashMapUnmanaged([4]u32, void) = .empty;
+    defer seen.deinit(allocator);
+    var by_dim: [4]std.ArrayList(Simplex) = @splat(.empty);
+    defer for (&by_dim) |*l| l.deinit(allocator);
+    for (tops) |t| {
+        for (1..@as(usize, 1) << @intCast(t.len)) |mask| {
+            var verts: [4]u32 = undefined;
+            var len: usize = 0;
+            for (t, 0..) |v, i| {
+                if (mask >> @intCast(i) & 1 == 1) {
+                    verts[len] = v;
+                    len += 1;
+                }
+            }
+            const s = sx(verts[0..len], @floatFromInt(len - 1));
+            const gop = try seen.getOrPut(allocator, keyOf(s));
+            if (!gop.found_existing) try by_dim[len - 1].append(allocator, s);
         }
     }
+    var out: std.ArrayList(Simplex) = .empty;
+    errdefer out.deinit(allocator);
+    for (by_dim) |l| try out.appendSlice(allocator, l.items);
+    return out.toOwnedSlice(allocator);
+}
+
+/// `smallestNonzero` of `L_k` at levels 0 to 3 of `closure(tops)` against
+/// the dense spectrum, with the Betti numbers from persistent homology.
+fn expectSmallestMatchesDense(tops: []const []const u32) !void {
+    const allocator = testing.allocator;
+    const simplices = try closure(allocator, tops);
+    defer allocator.free(simplices);
+    var h = try persistence.compute(allocator, simplices);
+    defer h.deinit(allocator);
+    for ([_]f64{ 0, 1, 2, 3 }) |level| {
+        const b = persistence.betti(h.pairs, level);
+        for (0..3) |kk| {
+            const k: u8 = @intCast(kk);
+            var sp = try spectrum(allocator, simplices, k, level);
+            defer sp.deinit(allocator);
+            const dense = summarize(sp.values, default_zero_tol);
+            try testing.expectEqual(b[k], dense.zeros);
+            const sparse = try smallestNonzero(allocator, simplices, k, level, b[k]);
+            if (dense.nonzero == 0) {
+                try testing.expectEqual(@as(?f64, null), sparse);
+                continue;
+            }
+            try testing.expectApproxEqRel(dense.min, sparse.?, 1e-8);
+        }
+    }
+}
+
+test "sparse min: cycles and paths against closed forms" {
+    const allocator = testing.allocator;
+    var tops: std.ArrayList([]const u32) = .empty;
+    defer tops.deinit(allocator);
+    var edges: [400][2]u32 = undefined;
+
+    // Cycle of 300 vertices: L0 and L1 (one loop) share the non-zero
+    // spectrum 2 - 2 cos(2 pi j / n), each value twice.
+    const n_cycle = 300;
+    for (0..n_cycle) |i| {
+        edges[i] = .{ @intCast(i), @intCast((i + 1) % n_cycle) };
+        if (edges[i][0] > edges[i][1]) std.mem.swap(u32, &edges[i][0], &edges[i][1]);
+        try tops.append(allocator, &edges[i]);
+    }
+    const cycle = try closure(allocator, tops.items);
+    defer allocator.free(cycle);
+    const gap_cycle = 2.0 - 2.0 * @cos(2.0 * std.math.pi / @as(f64, n_cycle));
+    try testing.expectApproxEqRel(gap_cycle, (try smallestNonzero(allocator, cycle, 0, 1.0, 1)).?, 1e-8);
+    try testing.expectApproxEqRel(gap_cycle, (try smallestNonzero(allocator, cycle, 1, 1.0, 1)).?, 1e-8);
+    try testing.expectEqual(@as(?f64, null), try smallestNonzero(allocator, cycle, 0, 0.0, n_cycle));
+
+    // Paths of 150 and 151 vertices: two components, no loop, and the two
+    // smallest non-zero eigenvalues 2 - 2 cos(pi / 151) and
+    // 2 - 2 cos(pi / 150) 1.3% apart.
+    tops.clearRetainingCapacity();
+    var e: usize = 0;
+    for ([_]u32{ 0, 150 }, [_]u32{ 150, 151 }) |first, len| {
+        for (0..len - 1) |i| {
+            edges[e] = .{ first + @as(u32, @intCast(i)), first + @as(u32, @intCast(i)) + 1 };
+            try tops.append(allocator, &edges[e]);
+            e += 1;
+        }
+    }
+    const paths = try closure(allocator, tops.items);
+    defer allocator.free(paths);
+    const gap_paths = 2.0 - 2.0 * @cos(std.math.pi / 151.0);
+    try testing.expectApproxEqRel(gap_paths, (try smallestNonzero(allocator, paths, 0, 1.0, 2)).?, 1e-8);
+    try testing.expectApproxEqRel(gap_paths, (try smallestNonzero(allocator, paths, 1, 1.0, 0)).?, 1e-8);
+    // The number of components is checked for L0.
+    try testing.expectError(error.InvalidZeros, smallestNonzero(allocator, paths, 0, 1.0, 1));
+    try testing.expectError(error.InvalidZeros, smallestNonzero(allocator, paths, 0, 1.0, 3));
+
+    // A failure to converge is NaN in the summary, the rest stays.
+    const capped = try sparseSummaryWith(allocator, paths, 0, 1.0, 2, .{ .min_max_products = 20 });
+    try testing.expect(std.math.isNan(capped.min));
+    const full = try sparseSummary(allocator, paths, 0, 1.0, 2);
+    try testing.expectApproxEqRel(gap_paths, full.min, 1e-8);
+    try testing.expectEqual(full.max, capped.max);
+    try testing.expectEqual(full.mean, capped.mean);
+}
+
+test "sparse min: tetrahedron strips and a hollow octahedron agree with the dense spectrum" {
+    const allocator = testing.allocator;
+    var tets: [200][4]u32 = undefined;
+    var tops: std.ArrayList([]const u32) = .empty;
+    defer tops.deinit(allocator);
+
+    // One strip of 60 tetrahedra {i, i+1, i+2, i+3}: small eigenvalues
+    // near (pi / length)^2 in every dimension.
+    for (0..60) |i| {
+        const v: u32 = @intCast(i);
+        tets[i] = .{ v, v + 1, v + 2, v + 3 };
+        try tops.append(allocator, &tets[i]);
+    }
+    try expectSmallestMatchesDense(tops.items);
+
+    // A second, disjoint strip one tetrahedron longer: two components and
+    // nearly equal smallest eigenvalues.
+    for (0..61) |i| {
+        const v: u32 = @intCast(100 + i);
+        tets[60 + i] = .{ v, v + 1, v + 2, v + 3 };
+        try tops.append(allocator, &tets[60 + i]);
+    }
+    try expectSmallestMatchesDense(tops.items);
+
+    // Boundary of an octahedron, a 2-sphere (b2 = 1), next to the strips.
+    var tris: [8][3]u32 = undefined;
+    for (0..8) |i| {
+        tris[i] = .{ 200 + @as(u32, @intCast(i & 1)), 202 + @as(u32, @intCast(i >> 1 & 1)), 204 + @as(u32, @intCast(i >> 2)) };
+        try tops.append(allocator, &tris[i]);
+    }
+    try expectSmallestMatchesDense(tops.items);
+    try expectSmallestMatchesDense(tops.items[tops.items.len - 8 ..]);
 }
