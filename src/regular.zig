@@ -27,18 +27,34 @@ pub const Triangulation = struct {
     tets: [][4]u32,
     /// Indices of points that are not vertices of the triangulation, ascending.
     redundant: []u32,
+    /// Dimension of the affine hull of the points: 3 unless they all lie in
+    /// a plane (2), on a line (1) or at one position (0).
+    dim: u8 = 3,
+    /// With `dim < 3` there are no tetrahedra; the triangulation then lives
+    /// in that plane or line and these are its top simplices (`dim + 1`
+    /// ascending vertices, padded with `no_vertex`).
+    lower: [][4]u32 = &.{},
+
+    /// The top simplices, whatever the dimension.
+    pub fn cells(self: Triangulation) []const [4]u32 {
+        return if (self.dim == 3) self.tets else self.lower;
+    }
 
     pub fn deinit(self: *Triangulation, allocator: Allocator) void {
+        allocator.free(self.lower);
         allocator.free(self.tets);
         allocator.free(self.redundant);
         self.* = undefined;
     }
 };
 
+pub const no_vertex = std.math.maxInt(u32);
+
 pub const Error = error{
-    /// Fewer than 5 points, or mismatched slice lengths.
+    /// No points, or mismatched slice lengths.
     InsufficientPoints,
-    /// Points are (numerically) coplanar or otherwise not full-dimensional.
+    /// The hull could not be started although the points are not coplanar,
+    /// or the lifted points of a planar input are themselves coplanar.
     DegenerateInput,
     NonFiniteInput,
 } || Allocator.Error;
@@ -160,9 +176,12 @@ fn jitter(i: usize) f64 {
 /// values. A lifted point exactly on the lower hull without being one of its
 /// vertices is reported redundant; with the default perturbation this needs
 /// an exact coincidence of perturbed weights.
+///
+/// Points that all lie in a plane or on a line, and inputs of fewer than 5
+/// points, are triangulated in their affine hull (see `Triangulation.dim`).
 pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const f64, options: Options) Error!Triangulation {
     const n = points.len;
-    if (n != weights.len or n < 5) return error.InsufficientPoints;
+    if (n != weights.len or n == 0) return error.InsufficientPoints;
 
     // Lift relative to the centroid: the lift changes by an affine function,
     // so the hull is combinatorially unchanged while magnitudes shrink.
@@ -188,10 +207,11 @@ pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const 
         for (lifted) |*l| l[3] /= extent;
     }
 
+    if (n < 5) return lowerDimensional(allocator, points, lifted);
     var hull = quickhull.buildHull(allocator, lifted) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InsufficientPoints => return error.InsufficientPoints,
-        error.DegenerateInput => return error.DegenerateInput,
+        error.DegenerateInput => return lowerDimensional(allocator, points, lifted),
     };
     defer hull.deinit();
 
@@ -225,6 +245,216 @@ pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const 
     const tets_owned = try tets.toOwnedSlice(allocator);
     errdefer allocator.free(tets_owned);
     return .{ .tets = tets_owned, .redundant = try redundant.toOwnedSlice(allocator) };
+}
+
+/// Exact sign of the orientation of three points in the plane of the
+/// coordinates `axes`; positive is counter-clockwise.
+fn orient2d(a: [2]f64, b: [2]f64, c: [2]f64) i8 {
+    // The same determinant as the orientation of the three points at height
+    // 0 and a fourth one above them.
+    const sign = predicates.orient3d(.{ a[0], a[1], 0 }, .{ b[0], b[1], 0 }, .{ c[0], c[1], 0 }, .{ 0, 0, 1 });
+    const unit = predicates.orient3d(.{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 });
+    return sign * unit;
+}
+
+const axis_pairs = [3][2]u8{ .{ 0, 1 }, .{ 0, 2 }, .{ 1, 2 } };
+
+/// Triangulation of points that the 4D hull cannot take: fewer than five,
+/// or all in one plane. `lifted[i]` is `(p_i, h_i)`.
+///
+/// The affine hull of the points is found exactly. Within it the lifted
+/// points are related to `(coordinates, h)` by an affine map that keeps the
+/// h direction, where `coordinates` are one or two input coordinates on
+/// which the hull projects injectively; so the regular triangulation is the
+/// lower hull of those lower-dimensional points, again with exact
+/// predicates on fixed values.
+fn lowerDimensional(allocator: Allocator, points: []const Vec3, lifted: []const quickhull.Vec4) Error!Triangulation {
+    const n = points.len;
+    const p0 = points[0];
+    const one = for (points[1..], 1..) |p, i| {
+        if (p[0] != p0[0] or p[1] != p0[1] or p[2] != p0[2]) break i;
+    } else return lowestPoint(allocator, lifted);
+    const p1 = points[one];
+
+    var pair: [2]u8 = undefined;
+    const two = search: for (points, 0..) |p, i| {
+        for (axis_pairs) |ax| {
+            if (orient2d(.{ p0[ax[0]], p0[ax[1]] }, .{ p1[ax[0]], p1[ax[1]] }, .{ p[ax[0]], p[ax[1]] }) != 0) {
+                pair = ax;
+                break :search i;
+            }
+        }
+    } else {
+        const axis: u8 = for (0..3) |a| {
+            if (p0[a] != p1[a]) break @intCast(a);
+        } else unreachable;
+        return lowerHull2(allocator, lifted, axis);
+    };
+
+    const three = for (points, 0..) |p, i| {
+        if (predicates.orient3d(p0, p1, points[two], p) != 0) break i;
+    } else return lowerHull3(allocator, lifted, pair, .{ 0, @intCast(one), @intCast(two) });
+
+    // Full-dimensional after all: four points are one tetrahedron, and five
+    // or more should not have ended up here.
+    if (n != 4) return error.DegenerateInput;
+    _ = three;
+    const tets = try allocator.alloc([4]u32, 1);
+    tets[0] = .{ 0, 1, 2, 3 };
+    return .{ .tets = tets, .redundant = &.{} };
+}
+
+fn finishLower(allocator: Allocator, n: usize, dim: u8, cells: *std.ArrayList([4]u32)) Error!Triangulation {
+    const used = try allocator.alloc(bool, n);
+    defer allocator.free(used);
+    @memset(used, false);
+    for (cells.items) |*c| {
+        std.mem.sort(u32, c[0 .. dim + 1], {}, std.sort.asc(u32));
+        for (c[0 .. dim + 1]) |v| used[v] = true;
+    }
+    std.mem.sort([4]u32, cells.items, {}, lessTet);
+    var redundant: std.ArrayList(u32) = .empty;
+    errdefer redundant.deinit(allocator);
+    for (used, 0..) |u, i| {
+        if (!u) try redundant.append(allocator, @intCast(i));
+    }
+    const redundant_owned = try redundant.toOwnedSlice(allocator);
+    errdefer allocator.free(redundant_owned);
+    return .{ .tets = &.{}, .redundant = redundant_owned, .dim = dim, .lower = try cells.toOwnedSlice(allocator) };
+}
+
+/// All points at one position: the heaviest ball (lowest lift) hides the rest.
+fn lowestPoint(allocator: Allocator, lifted: []const quickhull.Vec4) Error!Triangulation {
+    var best: u32 = 0;
+    for (lifted, 0..) |l, i| {
+        if (l[3] < lifted[best][3]) best = @intCast(i);
+    }
+    var cells: std.ArrayList([4]u32) = .empty;
+    defer cells.deinit(allocator);
+    try cells.append(allocator, .{ best, no_vertex, no_vertex, no_vertex });
+    return finishLower(allocator, lifted.len, 0, &cells);
+}
+
+/// Points on a line that `axis` parametrises: the lower hull of `(x, h)`.
+fn lowerHull2(allocator: Allocator, lifted: []const quickhull.Vec4, axis: u8) Error!Triangulation {
+    const order = try allocator.alloc(u32, lifted.len);
+    defer allocator.free(order);
+    for (order, 0..) |*o, i| o.* = @intCast(i);
+    const Context = struct {
+        lifted: []const quickhull.Vec4,
+        axis: u8,
+        fn less(ctx: @This(), a: u32, b: u32) bool {
+            const xa = ctx.lifted[a][ctx.axis];
+            const xb = ctx.lifted[b][ctx.axis];
+            if (xa != xb) return xa < xb;
+            if (ctx.lifted[a][3] != ctx.lifted[b][3]) return ctx.lifted[a][3] < ctx.lifted[b][3];
+            return a < b;
+        }
+    };
+    std.mem.sort(u32, order, Context{ .lifted = lifted, .axis = axis }, Context.less);
+
+    var chain: std.ArrayList(u32) = .empty;
+    defer chain.deinit(allocator);
+    for (order) |i| {
+        const p: [2]f64 = .{ lifted[i][axis], lifted[i][3] };
+        // Of several points at one position only the lowest can be a vertex.
+        if (chain.items.len > 0 and lifted[chain.items[chain.items.len - 1]][axis] == p[0]) continue;
+        while (chain.items.len >= 2) {
+            const a = lifted[chain.items[chain.items.len - 2]];
+            const b = lifted[chain.items[chain.items.len - 1]];
+            // A point on the segment is not a vertex ("on is not below").
+            if (orient2d(.{ a[axis], a[3] }, .{ b[axis], b[3] }, p) > 0) break;
+            _ = chain.pop();
+        }
+        try chain.append(allocator, i);
+    }
+    var cells: std.ArrayList([4]u32) = .empty;
+    defer cells.deinit(allocator);
+    for (chain.items[0 .. chain.items.len - 1], chain.items[1..]) |a, b| {
+        try cells.append(allocator, .{ a, b, no_vertex, no_vertex });
+    }
+    return finishLower(allocator, lifted.len, 1, &cells);
+}
+
+/// Points in a plane that the coordinates `pair` parametrise: the lower
+/// hull of `(u, v, h)`, built by inserting the points one at a time.
+/// `seed` are three points that are not collinear. Every insertion scans
+/// all faces, which is quadratic and fine for the inputs that end up here.
+fn lowerHull3(allocator: Allocator, lifted: []const quickhull.Vec4, pair: [2]u8, seed: [3]u32) Error!Triangulation {
+    const n = lifted.len;
+    const q = try allocator.alloc(Vec3, n);
+    defer allocator.free(q);
+    for (q, lifted) |*o, l| o.* = .{ l[pair[0]], l[pair[1]], l[3] };
+
+    var cells: std.ArrayList([4]u32) = .empty;
+    defer cells.deinit(allocator);
+
+    const apex = for (0..n) |i| {
+        if (predicates.orient3d(q[seed[0]], q[seed[1]], q[seed[2]], q[i]) != 0) break @as(u32, @intCast(i));
+    } else {
+        // The lifted points are coplanar: three points are one triangle,
+        // more would need weights that cancel the paraboloid exactly.
+        if (n != 3) return error.DegenerateInput;
+        try cells.append(allocator, .{ seed[0], seed[1], seed[2], no_vertex });
+        return finishLower(allocator, n, 2, &cells);
+    };
+
+    // Faces are oriented so that a point outside the hull is on the
+    // positive side of a face it can see.
+    var faces: std.ArrayList([3]u32) = .empty;
+    defer faces.deinit(allocator);
+    const corners = [4]u32{ seed[0], seed[1], seed[2], apex };
+    for (0..4) |skip| {
+        var f: [3]u32 = undefined;
+        var j: usize = 0;
+        for (corners, 0..) |c, i| {
+            if (i == skip) continue;
+            f[j] = c;
+            j += 1;
+        }
+        if (predicates.orient3d(q[f[0]], q[f[1]], q[f[2]], q[corners[skip]]) > 0) std.mem.swap(u32, &f[1], &f[2]);
+        try faces.append(allocator, f);
+    }
+
+    var visible_edges: std.AutoHashMapUnmanaged([2]u32, void) = .empty;
+    defer visible_edges.deinit(allocator);
+    var horizon: std.ArrayList([2]u32) = .empty;
+    defer horizon.deinit(allocator);
+
+    for (0..n) |pi| {
+        const p: u32 = @intCast(pi);
+        if (std.mem.indexOfScalar(u32, &corners, p) != null) continue;
+        visible_edges.clearRetainingCapacity();
+        horizon.clearRetainingCapacity();
+        // Visible faces are removed by swapping the last face in.
+        var i: usize = 0;
+        while (i < faces.items.len) {
+            const f = faces.items[i];
+            if (predicates.orient3d(q[f[0]], q[f[1]], q[f[2]], q[p]) > 0) {
+                for (0..3) |e| try visible_edges.put(allocator, .{ f[e], f[(e + 1) % 3] }, {});
+                _ = faces.swapRemove(i);
+            } else i += 1;
+        }
+        // An edge of the visible region whose other side stays is on the
+        // horizon; the new face keeps the edge's direction.
+        var it = visible_edges.keyIterator();
+        while (it.next()) |e| {
+            if (!visible_edges.contains(.{ e[1], e[0] })) try horizon.append(allocator, e.*);
+        }
+        for (horizon.items) |e| try faces.append(allocator, .{ e[0], e[1], p });
+    }
+
+    for (faces.items) |f| {
+        // A face is on the lower hull when a point straight below one of
+        // its corners is outside.
+        var below = q[f[0]];
+        below[2] -= @max(1.0, @abs(below[2]));
+        if (predicates.orient3d(q[f[0]], q[f[1]], q[f[2]], below) > 0) {
+            try cells.append(allocator, .{ f[0], f[1], f[2], no_vertex });
+        }
+    }
+    if (cells.items.len == 0) return error.DegenerateInput;
+    return finishLower(allocator, n, 2, &cells);
 }
 
 fn lessTet(_: void, a: [4]u32, b: [4]u32) bool {
@@ -454,15 +684,97 @@ test "triangulate: tetrahedra fill the convex hull" {
     try testing.expect(report.ok());
 }
 
-test "triangulate: rejects too few and coplanar points" {
+test "triangulate: four points are one tetrahedron" {
     const allocator = testing.allocator;
     const few = [_]Vec3{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
-    try testing.expectError(error.InsufficientPoints, triangulate(allocator, &few, &.{ 0, 0, 0, 0 }, .{}));
+    var tri = try triangulate(allocator, &few, &.{ 0, 0, 0, 0 }, .{});
+    defer tri.deinit(allocator);
+    try testing.expectEqual(@as(u8, 3), tri.dim);
+    try testing.expectEqualSlices([4]u32, &.{.{ 0, 1, 2, 3 }}, tri.cells());
+    try testing.expectEqual(@as(usize, 0), tri.redundant.len);
+    try testing.expectError(error.InsufficientPoints, triangulate(allocator, &.{}, &.{}, .{}));
+}
 
-    var flat: [9]Vec3 = undefined;
-    for (0..9) |i| flat[i] = .{ @floatFromInt(i % 3), @floatFromInt(i / 3), 0.0 };
-    const ws: [9]f64 = @splat(0.0);
-    try testing.expectError(error.DegenerateInput, triangulate(allocator, &flat, &ws, .{}));
+test "triangulate: planar grids are triangulated in their plane" {
+    const allocator = testing.allocator;
+    const m = 6;
+    // Coefficients that keep the points exactly coplanar in f64; a plane
+    // with rounded coordinates is a (thin) full-dimensional input.
+    const planes = [_][3]f64{ .{ 0, 0, 2.5 }, .{ 1, 2, 0 }, .{ -0.25, 0.5, 11 } };
+    for (planes) |pl| {
+        for ([_]u8{ 0, 1, 2 }) |up| {
+            var pts: [m * m]Vec3 = undefined;
+            for (&pts, 0..) |*p, i| {
+                const u: f64 = @floatFromInt(i % m);
+                const v: f64 = @floatFromInt(i / m);
+                // `up` is the coordinate that depends on the other two.
+                p.*[up] = pl[0] * u + pl[1] * v + pl[2];
+                p.*[(up + 1) % 3] = u;
+                p.*[(up + 2) % 3] = v;
+            }
+            const ws: [m * m]f64 = @splat(1.0);
+            var tri = try triangulate(allocator, &pts, &ws, .{});
+            defer tri.deinit(allocator);
+            try testing.expectEqual(@as(u8, 2), tri.dim);
+            try testing.expectEqual(@as(usize, 0), tri.tets.len);
+            try testing.expectEqual(@as(usize, 2 * (m - 1) * (m - 1)), tri.cells().len);
+            try testing.expectEqual(@as(usize, 0), tri.redundant.len);
+            for (tri.cells()) |c| {
+                try testing.expect(c[0] < c[1] and c[1] < c[2]);
+                try testing.expectEqual(no_vertex, c[3]);
+            }
+        }
+    }
+}
+
+test "triangulate: a buried point of a planar input is redundant" {
+    const allocator = testing.allocator;
+    const pts = [_]Vec3{ .{ 0, 0, 1 }, .{ 4, 0, 1 }, .{ 0, 4, 1 }, .{ 1, 1, 1 }, .{ 4, 4, 1 } };
+    // Point 3 is a much smaller ball inside the others.
+    var tri = try triangulate(allocator, &pts, &.{ 9, 9, 9, -50, 9 }, .{});
+    defer tri.deinit(allocator);
+    try testing.expectEqual(@as(u8, 2), tri.dim);
+    try testing.expectEqual(@as(usize, 2), tri.cells().len);
+    try testing.expectEqualSlices(u32, &.{3}, tri.redundant);
+
+    // Three points are one triangle.
+    var one = try triangulate(allocator, pts[0..3], &.{ 1, 2, 3 }, .{});
+    defer one.deinit(allocator);
+    try testing.expectEqualSlices([4]u32, &.{.{ 0, 1, 2, no_vertex }}, one.cells());
+}
+
+test "triangulate: collinear points become a chain" {
+    const allocator = testing.allocator;
+    // Out of order along the line, with a duplicate position and a buried ball.
+    const pts = [_]Vec3{ .{ 3, 6, -3 }, .{ 0, 0, 0 }, .{ 1, 2, -1 }, .{ 2, 4, -2 }, .{ 1, 2, -1 }, .{ 4, 8, -4 } };
+    var tri = try triangulate(allocator, &pts, &.{ 1, 1, 1, -30, 0.5, 1 }, .{});
+    defer tri.deinit(allocator);
+    try testing.expectEqual(@as(u8, 1), tri.dim);
+    const expected = [_][4]u32{
+        .{ 0, 2, no_vertex, no_vertex },
+        .{ 0, 5, no_vertex, no_vertex },
+        .{ 1, 2, no_vertex, no_vertex },
+    };
+    try testing.expectEqualSlices([4]u32, &expected, tri.cells());
+    try testing.expectEqualSlices(u32, &.{ 3, 4 }, tri.redundant);
+
+    var two = try triangulate(allocator, pts[0..2], &.{ 0, 0 }, .{});
+    defer two.deinit(allocator);
+    try testing.expectEqualSlices([4]u32, &.{.{ 0, 1, no_vertex, no_vertex }}, two.cells());
+}
+
+test "triangulate: coincident points keep the largest ball" {
+    const allocator = testing.allocator;
+    const pts = [_]Vec3{ .{ 1, 2, 3 }, .{ 1, 2, 3 }, .{ 1, 2, 3 } };
+    var tri = try triangulate(allocator, &pts, &.{ 1, 4, 2 }, .{});
+    defer tri.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), tri.dim);
+    try testing.expectEqualSlices([4]u32, &.{.{ 1, no_vertex, no_vertex, no_vertex }}, tri.cells());
+    try testing.expectEqualSlices(u32, &.{ 0, 2 }, tri.redundant);
+
+    var single = try triangulate(allocator, pts[0..1], &.{0}, .{});
+    defer single.deinit(allocator);
+    try testing.expectEqual(@as(usize, 1), single.cells().len);
 }
 
 test "triangulate: degenerate cubic grid keeps every point" {

@@ -47,7 +47,7 @@ pub fn analyzeWeightedWith(
     var tri = try regular.triangulate(allocator, points, weights, .{});
     errdefer tri.deinit(allocator);
     const report = try regular.verify(allocator, points, weights, tri.tets, verify_tolerance);
-    var filtration = try alpha.build(allocator, points, weights, tri.tets);
+    var filtration = try alpha.buildCells(allocator, points, weights, tri.cells(), tri.dim);
     errdefer filtration.deinit(allocator);
     const homology = try persistence.computeWithOptions(allocator, filtration.simplices, homology_options);
     return .{ .triangulation = tri, .filtration = filtration, .homology = homology, .report = report };
@@ -183,4 +183,37 @@ test "random balls: Euler characteristic matches at every level" {
 test "alphaToRadius" {
     try testing.expectApproxEqAbs(@as(f64, 2.0), alphaToRadius(3.0, 1.0), 1e-12);
     try testing.expectEqual(@as(f64, 0.0), alphaToRadius(-2.0, 1.0));
+}
+
+test "planar ring of balls has one loop" {
+    const allocator = testing.allocator;
+    // The same ring exactly in the plane z = 2: the complex is the planar
+    // alpha complex, without tetrahedra.
+    var pts: [12]Vec3 = undefined;
+    for (&pts, 0..) |*p, i| {
+        const t = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / 12.0;
+        p.* = .{ 5.0 * @cos(t), 5.0 * @sin(t), 2.0 };
+    }
+    const rs: [12]f64 = @splat(1.5);
+    var a = try analyze(allocator, &pts, &rs, 0.0);
+    defer a.deinit(allocator);
+    try testing.expectEqual(@as(u8, 2), a.triangulation.dim);
+    try testing.expectEqual(@as(u32, 0), a.filtration.counts.tetrahedra);
+    try testing.expectEqual([3]u32{ 1, 1, 0 }, a.betti(0.0));
+    try testing.expect(a.report.ok());
+}
+
+test "one and two balls" {
+    const allocator = testing.allocator;
+    const pts = [_]Vec3{ .{ 0, 0, 0 }, .{ 2, 0, 0 } };
+    var one = try analyze(allocator, pts[0..1], &.{1.5}, 0.0);
+    defer one.deinit(allocator);
+    try testing.expectEqual(@as(usize, 1), one.homology.pairs.len);
+    try testing.expectEqual([3]u32{ 1, 0, 0 }, one.betti(0.0));
+
+    var two = try analyze(allocator, &pts, &.{ 1.5, 1.5 }, 0.0);
+    defer two.deinit(allocator);
+    // The balls of squared radius 2.25 + alpha touch at alpha = -1.25.
+    try testing.expectEqual([3]u32{ 2, 0, 0 }, two.betti(-1.5));
+    try testing.expectEqual([3]u32{ 1, 0, 0 }, two.betti(-1.0));
 }

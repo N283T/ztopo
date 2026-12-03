@@ -42,6 +42,9 @@
   Laplacians above the dense limit report everything but `min` and `median`.
 - `--image` and `--sigma`: persistence images per dimension
   (`vectorize.persistenceImage`), matching GUDHI's `PersistenceImage`.
+- Inputs of fewer than five points and points that are exactly coplanar or
+  collinear are triangulated in their affine hull (`Triangulation.dim`,
+  `Triangulation.cells()`, `alpha.buildCells`) instead of being rejected.
 
 ### Changed
 

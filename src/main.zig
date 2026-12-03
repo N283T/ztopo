@@ -725,7 +725,7 @@ fn analyze(
     const atoms = loaded.atoms;
     const radii = loaded.radii;
     const unknown = loaded.unknown;
-    if (atoms.len < 5) return report(log, "{s}: only {d} atoms selected, need at least 5", .{ path, atoms.len });
+    if (atoms.len == 0) return report(log, "{s}: no atoms selected", .{path});
 
     const points = try allocator.alloc(ztopo.Vec3, atoms.len);
     defer allocator.free(points);

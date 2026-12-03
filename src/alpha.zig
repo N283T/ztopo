@@ -109,6 +109,30 @@ pub fn build(
     weights: []const f64,
     tets: []const [4]u32,
 ) Allocator.Error!Filtration {
+    return buildCells(allocator, points, weights, tets, 3);
+}
+
+/// Top simplex of a lower-dimensional triangulation: it has no coface, so
+/// it enters at the power of its own smallest orthogonal sphere.
+fn seed(comptime k: usize, allocator: Allocator, map: *FaceMap(k), points: []const Vec3, weights: []const f64, cell: [4]u32) Allocator.Error!void {
+    const key: [k]u32 = cell[0..k].*;
+    const s = sphereOf(points, weights, &key);
+    try map.put(allocator, key, .{ .power = s.power, .center = s.center });
+}
+
+/// Build the alpha filtration from the top simplices `cells` of a
+/// triangulation of dimension `dim` (`regular.Triangulation.cells()`):
+/// tetrahedra for 3, and triangles, edges or a vertex when the points span
+/// less than space.
+pub fn buildCells(
+    allocator: Allocator,
+    points: []const Vec3,
+    weights: []const f64,
+    cells: []const [4]u32,
+    dim: u8,
+) Allocator.Error!Filtration {
+    std.debug.assert(dim <= 3);
+    const tets: []const [4]u32 = if (dim == 3) cells else &.{};
     var tris: FaceMap(3) = .empty;
     defer tris.deinit(allocator);
     var edges: FaceMap(2) = .empty;
@@ -124,6 +148,12 @@ pub fn build(
         try out.append(allocator, .{ .dim = 3, .vertices = t, .value = s.power });
         try pushDown(3, allocator, &tris, points, weights, t, s.power);
     }
+    for (cells) |c| switch (dim) {
+        2 => try seed(3, allocator, &tris, points, weights, c),
+        1 => try seed(2, allocator, &edges, points, weights, c),
+        0 => try seed(1, allocator, &verts, points, weights, c),
+        else => {},
+    };
     for (tris.keys(), tris.values()) |k, f| {
         const v = f.value();
         try out.append(allocator, .{ .dim = 2, .vertices = .{ k[0], k[1], k[2], no_vertex }, .value = v });

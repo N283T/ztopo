@@ -60,6 +60,15 @@ carrying their own triangulation.
   reported redundant, and coplanar facets may be adjacent (an arbitrary but
   valid triangulation of a non-simplicial face). Every input point that is
   a vertex of the lower hull is kept.
+- **Flat inputs are triangulated in their affine hull.** When the points
+  are exactly coplanar or collinear (or fewer than five), the lifted points
+  span less than 4D and the hull code does not apply. Within the affine
+  hull the lifted points are an affine image of `(u, v, h)` (or `(u, h)`),
+  with `u, v` input coordinates on which the hull projects injectively and
+  `h` the same lifted value as before, so the triangulation is the lower
+  hull of those points: an incremental 3D hull or a monotone chain, with
+  the same exact orient3d. Nearly flat inputs are full-dimensional and go
+  through the 4D hull as usual.
 - **Weight perturbation stays as the tie-breaker.** Each weight is perturbed
   by a deterministic per-index amount of at most 1e-7 A^2 before lifting, so
   that co-orthospherical points (a cubic grid of equal balls) do not make
@@ -122,8 +131,6 @@ carrying their own triangulation.
   floating-point residuals; only the fifth is checked exactly (with a scan
   for any point off their hyperplane). An input that is full-dimensional
   only by a margin near rounding could be rejected as `DegenerateInput`.
-- **Lower-dimensional input.** Coplanar or collinear atoms (and fewer than
-  five atoms) are rejected with `DegenerateInput`.
 - **Attachment tests are floating point.** A simplex whose opposite vertex
   lies within rounding of its orthosphere may be classified either way; the
   value then differs only by rounding, but the birth/death simplex can.

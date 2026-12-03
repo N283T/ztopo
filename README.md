@@ -92,6 +92,10 @@ reported on stderr and skipped, and the exit status is then 1:
 ztopo --atoms CA --radius 0 --stats models/*.pdb > stats.tsv
 ```
 
+Any number of atoms works. Atoms that all lie exactly in a plane or on a line
+are analysed as the alpha complex of that plane or line (no tetrahedra), which
+is what the 3D complex degenerates to.
+
 Input is PDB or mmCIF (optionally gzipped), or a `.xyzr` text file with
 `x y z radius` per line. Run `ztopo --help` for the other selection options
 (model, hydrogens, HETATM, water, altloc) and `--probe`.
