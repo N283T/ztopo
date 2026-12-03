@@ -36,3 +36,10 @@
   symmetric eigenvalue solver and per-level summary statistics.
 - `--laplacian` and `--persistent`: spectrum summaries of the Hodge and
   persistent Laplacians on a grid of levels.
+- Several input files in one run, analysed in parallel (`--jobs`) and written
+  in input order with a `file` column; `--list` reads paths from a file.
+
+### Changed
+
+- The triangulation warning names the file.
+- A closed output pipe ends the run quietly instead of printing an error.

@@ -6,9 +6,12 @@ const usage_text =
     \\ztopo {s} — weighted alpha complexes and persistent homology for structures
     \\
     \\USAGE:
-    \\  ztopo [OPTIONS] <structure.pdb|structure.cif[.gz]|balls.xyzr>
+    \\  ztopo [OPTIONS] <structure.pdb|structure.cif[.gz]|balls.xyzr>...
     \\
     \\Writes persistence pairs as TSV to stdout and a summary to stderr.
+    \\With several inputs the files are processed in parallel, every row
+    \\starts with a "file" column, rows keep the order of the inputs, and a
+    \\file that fails is reported on stderr and skipped (exit status 1).
     \\Filtration values are alpha in Angstrom^2: at level alpha each atom is a
     \\ball of squared radius (r_vdw + probe)^2 + alpha, so alpha = 0 is the
     \\molecule itself. A .xyzr file is plain text with "x y z radius" per line.
@@ -39,12 +42,15 @@ const usage_text =
     \\  --chains <IDS>          Keep only these chains
     \\  --radius <A>            Use this radius for every atom (0 gives the
     \\                          unweighted alpha complex)
+    \\  --list <FILE>           Read more input paths from FILE, one per line
+    \\  --jobs <N>              Files processed at once [number of CPUs]
     \\  --model <N>             Model number to read [1]
     \\  --hydrogens             Keep hydrogen atoms
     \\  --no-hetatm             Drop HETATM records
     \\  --water                 Keep water
     \\  --altloc <first|occupancy|all>  Alternate location policy [first]
     \\  --measure               Add union-of-balls volume and area to the summary
+    \\                          (single input only)
     \\  --precision <N>         Decimal places in the output [4]
     \\  --quiet                 No summary on stderr
     \\  -h, --help              Show help
@@ -53,7 +59,9 @@ const usage_text =
 ;
 
 const Config = struct {
-    path: ?[]const u8 = null,
+    paths: std.ArrayList([]const u8) = .empty,
+    list: ?[]const u8 = null,
+    jobs: ?usize = null,
     probe: f64 = 0.0,
     min_persistence: f64 = 0.0,
     dim: ?u8 = null,
@@ -133,7 +141,8 @@ fn parseFloat(flag: []const u8, text: []const u8) f64 {
 
 const Action = enum { run, help, version };
 
-fn parseArgs(args: []const []const u8, config: *Config) Action {
+/// `arena` holds the list of input paths.
+fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config) Action {
     const eql = std.mem.eql;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -207,14 +216,18 @@ fn parseArgs(args: []const []const u8, config: *Config) Action {
             const v = nextValue(args, &i);
             config.precision = std.fmt.parseInt(u8, v, 10) catch fail("invalid --precision: {s}", .{v});
             if (config.precision > 17) fail("--precision must be at most 17", .{});
+        } else if (eql(u8, a, "--list")) {
+            config.list = nextValue(args, &i);
+        } else if (eql(u8, a, "--jobs")) {
+            const v = nextValue(args, &i);
+            config.jobs = std.fmt.parseInt(usize, v, 10) catch fail("invalid --jobs: {s}", .{v});
+            if (config.jobs == 0) fail("--jobs must be at least 1", .{});
         } else if (eql(u8, a, "--quiet")) {
             config.quiet = true;
         } else if (a.len > 1 and a[0] == '-') {
             fail("unknown option {s}", .{a});
-        } else if (config.path != null) {
-            fail("more than one input file", .{});
         } else {
-            config.path = a;
+            config.paths.append(arena, a) catch fail("out of memory", .{});
         }
     }
     const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles) + @intFromBool(config.laplacian != null);
@@ -533,6 +546,8 @@ fn gridAlpha(grid: ztopo.vectorize.Grid, i: usize, scale: GridScale) f64 {
 fn writeLaplacian(
     allocator: std.mem.Allocator,
     w: *std.Io.Writer,
+    log: *std.Io.Writer,
+    path: []const u8,
     simplices: []const ztopo.persistence.Simplex,
     grid: ztopo.vectorize.Grid,
     config: Config,
@@ -553,9 +568,10 @@ fn writeLaplacian(
                 lap.persistentSpectrum(allocator, simplices, @intCast(k), a, b)
             else
                 lap.spectrum(allocator, simplices, @intCast(k), a)) catch |err| switch (err) {
-                error.TooLarge => fail(
-                    "the Laplacian of dimension {d} at alpha={d} is too large for the dense solver (limit {d} simplices); select fewer atoms (e.g. --atoms CA), lower the level or use --dim",
-                    .{ k, b, lap.max_dimension },
+                error.TooLarge => return report(
+                    log,
+                    "{s}: the Laplacian of dimension {d} at alpha={d} is too large for the dense solver (limit {d} simplices); select fewer atoms (e.g. --atoms CA), lower the level or use --dim",
+                    .{ path, k, b, lap.max_dimension },
                 ),
                 else => |e| return e,
             };
@@ -591,19 +607,33 @@ fn writeStats(w: *std.Io.Writer, pairs: []const ztopo.persistence.Pair, config: 
     }
 }
 
-fn run(init: std.process.Init, config: Config) !void {
-    const allocator = init.gpa;
-    const io = init.io;
-    const path = config.path.?;
+/// Writes a message to `log`; the caller returns the error to give up on
+/// the current file.
+fn report(log: *std.Io.Writer, comptime format: []const u8, args: anytype) error{Reported} {
+    log.print("Error: " ++ format ++ "\n", args) catch {};
+    return error.Reported;
+}
 
+/// Analyses one file: the table goes to `w`, messages to `log`. With
+/// `summary` the counts of the complex are logged too. `error.Reported`
+/// means the reason is already in `log`.
+fn analyze(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    config: Config,
+    w: *std.Io.Writer,
+    log: *std.Io.Writer,
+    summary: bool,
+) !void {
     var loaded = load(allocator, io, path, config.input) catch |err|
-        fail("cannot read {s}: {s}", .{ path, @errorName(err) });
+        return report(log, "cannot read {s}: {s}", .{ path, @errorName(err) });
     defer loaded.deinit(allocator);
     try loaded.restrict(allocator, config.select, config.radius);
     const atoms = loaded.atoms;
     const radii = loaded.radii;
     const unknown = loaded.unknown;
-    if (atoms.len < 5) fail("{s}: only {d} atoms selected, need at least 5", .{ path, atoms.len });
+    if (atoms.len < 5) return report(log, "{s}: only {d} atoms selected, need at least 5", .{ path, atoms.len });
 
     const points = try allocator.alloc(ztopo.Vec3, atoms.len);
     defer allocator.free(points);
@@ -614,12 +644,9 @@ fn run(init: std.process.Init, config: Config) !void {
         .cycle_min_persistence = config.min_persistence,
     };
     var analysis = ztopo.pipeline.analyzeWith(allocator, points, radii, config.probe, homology_options) catch |err|
-        fail("{s}: analysis failed: {s}", .{ path, @errorName(err) });
+        return report(log, "{s}: analysis failed: {s}", .{ path, @errorName(err) });
     defer analysis.deinit(allocator);
 
-    var buffer: [64 * 1024]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &buffer);
-    const w = &stdout.interface;
     var reported: [3]usize = .{ 0, 0, 0 };
     var n_voids: usize = 0;
     if (config.voids) {
@@ -631,7 +658,7 @@ fn run(init: std.process.Init, config: Config) !void {
     } else if (config.stats) {
         try writeStats(w, analysis.homology.pairs, config);
     } else if (config.laplacian) |grid| {
-        try writeLaplacian(allocator, w, analysis.filtration.simplices, grid, config);
+        try writeLaplacian(allocator, w, log, path, analysis.filtration.simplices, grid, config);
     } else if (config.cycles) {
         reported = try writeCycles(allocator, w, atoms, points, analysis, config);
     } else {
@@ -663,10 +690,10 @@ fn run(init: std.process.Init, config: Config) !void {
     }
     try w.flush();
 
-    if (!config.quiet) {
+    if (summary) {
         const c = analysis.filtration.counts;
         const b = analysis.betti(config.level);
-        std.debug.print(
+        try log.print(
             \\atoms: {d} ({d} redundant, {d} with unknown element)
             \\complex: {d} vertices, {d} edges, {d} triangles, {d} tetrahedra
             \\betti at alpha={d}: b0={d} b1={d} b2={d}
@@ -678,45 +705,197 @@ fn run(init: std.process.Init, config: Config) !void {
             b[1],         b[2],
         });
         if (config.voids) {
-            std.debug.print("voids reported: {d}\n", .{n_voids});
+            try log.print("voids reported: {d}\n", .{n_voids});
         } else if (config.betti_curve) |grid| {
-            std.debug.print("levels reported: {d}\n", .{grid.n});
+            try log.print("levels reported: {d}\n", .{grid.n});
         } else if (config.stats or config.laplacian != null) {
             // The table is the report.
         } else {
-            std.debug.print("pairs reported: H0={d} H1={d} H2={d}\n", .{ reported[0], reported[1], reported[2] });
+            try log.print("pairs reported: H0={d} H1={d} H2={d}\n", .{ reported[0], reported[1], reported[2] });
         }
         if (config.measure) {
             const weights = try allocator.alloc(f64, radii.len);
             defer allocator.free(weights);
             for (radii, weights) |rad, *wt| wt.* = ztopo.radii.weight(rad, config.probe);
             var m = ztopo.measure.unionOfBalls(allocator, points, weights, analysis.filtration.simplices) catch |err|
-                fail("{s}: measure failed: {s}", .{ path, @errorName(err) });
+                return report(log, "{s}: measure failed: {s}", .{ path, @errorName(err) });
             defer m.deinit(allocator);
-            std.debug.print("union of balls: volume={d:.3} A^3 area={d:.3} A^2\n", .{ m.volume, m.area });
+            try log.print("union of balls: volume={d:.3} A^3 area={d:.3} A^2\n", .{ m.volume, m.area });
         }
-        const r = analysis.report;
-        if (!r.ok()) {
-            std.debug.print(
-                "Warning: triangulation check failed ({d} non-manifold, {d} overlapping, {d} irregular faces; worst excess {e:.2}). Results may contain spurious classes.\n",
-                .{ r.non_manifold_faces, r.overlapping_pairs, r.irregular_faces, r.worst_excess },
-            );
+    }
+    const r = analysis.report;
+    if (!config.quiet and !r.ok()) {
+        try log.print(
+            "Warning: {s}: triangulation check failed ({d} non-manifold, {d} overlapping, {d} irregular faces; worst excess {e:.2}). Results may contain spurious classes.\n",
+            .{ path, r.non_manifold_faces, r.overlapping_pairs, r.irregular_faces, r.worst_excess },
+        );
+    }
+}
+
+const Outcome = struct {
+    out: []u8,
+    log: []u8,
+    failed: bool,
+
+    fn deinit(self: Outcome, allocator: std.mem.Allocator) void {
+        allocator.free(self.out);
+        allocator.free(self.log);
+    }
+};
+
+/// `analyze` into memory, for one file of a batch. Never fails: whatever
+/// goes wrong ends up in `log` with `failed` set.
+fn analyzeBuffered(allocator: std.mem.Allocator, io: std.Io, path: []const u8, config: Config) Outcome {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var log: std.Io.Writer.Allocating = .init(allocator);
+    defer log.deinit();
+    var failed = false;
+    analyze(allocator, io, path, config, &out.writer, &log.writer, false) catch |err| {
+        failed = true;
+        if (err != error.Reported) log.writer.print("Error: {s}: {s}\n", .{ path, @errorName(err) }) catch {};
+    };
+    const empty: []u8 = &.{};
+    const out_bytes = out.toOwnedSlice() catch blk: {
+        failed = true;
+        break :blk empty;
+    };
+    const log_bytes = log.toOwnedSlice() catch blk: {
+        failed = true;
+        break :blk empty;
+    };
+    return .{ .out = out_bytes, .log = log_bytes, .failed = failed };
+}
+
+/// Copies one file's table to `w` with the path as first column. The
+/// header (the first line of every table) is written once per batch.
+fn writePrefixed(w: *std.Io.Writer, path: []const u8, table: []const u8, header_written: *bool) !void {
+    var lines = std.mem.splitScalar(u8, table, '\n');
+    const header = lines.first();
+    if (!header_written.* and header.len > 0) {
+        try w.print("file\t{s}\n", .{header});
+        header_written.* = true;
+    }
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        try w.print("{s}\t{s}\n", .{ path, line });
+    }
+}
+
+/// A reader that stopped listening (`ztopo ... | head`) ends the run
+/// quietly; any other write error is reported.
+fn outputFailed(stdout: *const std.Io.File.Writer) noreturn {
+    if (stdout.err) |err| {
+        if (err == error.BrokenPipe) std.process.exit(1);
+        fail("cannot write the output: {s}", .{@errorName(err)});
+    }
+    fail("cannot write the output", .{});
+}
+
+const Task = std.Io.Future(Outcome);
+
+fn spawn(allocator: std.mem.Allocator, io: std.Io, path: []const u8, config: Config) Task {
+    // Without a spare thread the file is simply analysed right here.
+    return io.concurrent(analyzeBuffered, .{ allocator, io, path, config }) catch
+        .{ .any_future = null, .result = analyzeBuffered(allocator, io, path, config) };
+}
+
+/// Several inputs: `jobs` files are in flight at a time and the tables are
+/// written in input order. Returns the number of files that failed.
+fn runBatch(init: std.process.Init, config: Config) !usize {
+    const allocator = init.gpa;
+    const io = init.io;
+    const paths = config.paths.items;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const jobs = @max(1, @min(config.jobs orelse cpus, paths.len));
+
+    var buffer: [64 * 1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &buffer);
+    const w = &stdout.interface;
+
+    // File i lives in slot i % jobs: the slot is refilled with file
+    // i + jobs as soon as file i has been written.
+    const slots = try allocator.alloc(Task, jobs);
+    defer allocator.free(slots);
+    var spawned: usize = 0;
+    var done: usize = 0;
+    // On an early exit (a closed pipe) the tasks in flight still own memory.
+    defer for (done..spawned) |i| slots[i % jobs].await(io).deinit(allocator);
+    while (spawned < jobs) : (spawned += 1) slots[spawned] = spawn(allocator, io, paths[spawned], config);
+
+    var failed: usize = 0;
+    var header_written = false;
+    while (done < paths.len) {
+        const slot = &slots[done % jobs];
+        const outcome = slot.await(io);
+        done += 1;
+        defer outcome.deinit(allocator);
+        if (spawned < paths.len) {
+            slot.* = spawn(allocator, io, paths[spawned], config);
+            spawned += 1;
         }
+        std.debug.print("{s}", .{outcome.log});
+        if (outcome.failed) {
+            failed += 1;
+            continue;
+        }
+        writePrefixed(w, paths[done - 1], outcome.out, &header_written) catch outputFailed(&stdout);
+    }
+    w.flush() catch outputFailed(&stdout);
+    if (!config.quiet) std.debug.print("files: {d} ({d} failed)\n", .{ paths.len, failed });
+    return failed;
+}
+
+/// One input: the table is streamed to stdout.
+fn runSingle(init: std.process.Init, config: Config) !void {
+    const allocator = init.gpa;
+    var buffer: [64 * 1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    var log: std.Io.Writer.Allocating = .init(allocator);
+    defer log.deinit();
+    const result = analyze(allocator, init.io, config.paths.items[0], config, &stdout.interface, &log.writer, !config.quiet);
+    std.debug.print("{s}", .{log.written()});
+    result catch |err| switch (err) {
+        error.Reported => std.process.exit(2),
+        error.WriteFailed => outputFailed(&stdout),
+        else => |e| return e,
+    };
+}
+
+/// Appends the non-empty lines of `list_path` to the inputs.
+fn readList(arena: std.mem.Allocator, io: std.Io, list_path: []const u8, paths: *std.ArrayList([]const u8)) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, list_path, arena, .unlimited);
+    var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t");
+        if (line.len > 0) try paths.append(arena, line);
     }
 }
 
 pub fn main(init: std.process.Init) !void {
-    const args_z = try init.minimal.args.toSlice(init.arena.allocator());
+    const arena = init.arena.allocator();
+    const args_z = try init.minimal.args.toSlice(arena);
     const args: []const []const u8 = @ptrCast(args_z);
 
     var config: Config = .{};
-    const action = parseArgs(args, &config);
-    if (action == .run and config.path == null) {
-        std.debug.print(usage_text, .{build_options.version});
-        std.process.exit(2);
+    const action = parseArgs(arena, args, &config);
+    if (action == .run) {
+        if (config.list) |list_path| {
+            readList(arena, init.io, list_path, &config.paths) catch |err|
+                fail("cannot read {s}: {s}", .{ list_path, @errorName(err) });
+        }
+        if (config.paths.items.len == 0) {
+            std.debug.print(usage_text, .{build_options.version});
+            std.process.exit(2);
+        }
     }
     switch (action) {
-        .run => try run(init, config),
+        .run => if (config.paths.items.len == 1) {
+            try runSingle(init, config);
+        } else {
+            if (config.measure) fail("--measure takes a single input", .{});
+            if (try runBatch(init, config) > 0) std.process.exit(1);
+        },
         .help, .version => {
             var buffer: [4096]u8 = undefined;
             var stdout = std.Io.File.stdout().writer(init.io, &buffer);
@@ -728,6 +907,30 @@ pub fn main(init: std.process.Init) !void {
             try stdout.interface.flush();
         },
     }
+}
+
+test "writePrefixed: one header per batch, path on every row" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var header_written = false;
+    try writePrefixed(&out.writer, "a.pdb", "dim\tcount\n0\t3\n1\t2\n", &header_written);
+    try writePrefixed(&out.writer, "b.pdb", "dim\tcount\n", &header_written);
+    try writePrefixed(&out.writer, "c.pdb", "dim\tcount\n2\t1\n", &header_written);
+    try std.testing.expectEqualStrings(
+        "file\tdim\tcount\na.pdb\t0\t3\na.pdb\t1\t2\nc.pdb\t2\t1\n",
+        out.written(),
+    );
+}
+
+test "parseArgs: several inputs and --jobs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var config: Config = .{};
+    _ = parseArgs(arena.allocator(), &.{ "ztopo", "a.pdb", "--jobs", "3", "b.cif", "--list", "more.txt" }, &config);
+    try std.testing.expectEqual(@as(usize, 2), config.paths.items.len);
+    try std.testing.expectEqualStrings("b.cif", config.paths.items[1]);
+    try std.testing.expectEqual(@as(?usize, 3), config.jobs);
+    try std.testing.expectEqualStrings("more.txt", config.list.?);
 }
 
 test "parseXyzr: comments, separators and blank lines" {
@@ -749,15 +952,17 @@ test "parseXyzr: rejects malformed lines" {
 }
 
 test "parseArgs: options and input path" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
     var config: Config = .{};
-    const action = parseArgs(&.{ "ztopo", "--probe", "1.4", "--voids", "--level", "-0.5", "--altloc", "occupancy", "a.cif" }, &config);
+    const action = parseArgs(arena.allocator(), &.{ "ztopo", "--probe", "1.4", "--voids", "--level", "-0.5", "--altloc", "occupancy", "a.cif" }, &config);
     try std.testing.expectEqual(Action.run, action);
     try std.testing.expectEqual(@as(f64, 1.4), config.probe);
     try std.testing.expect(config.voids);
     try std.testing.expectEqual(@as(f64, -0.5), config.level);
     try std.testing.expectEqual(ztopo.input.AltlocPolicy.highest_occupancy, config.input.altloc);
-    try std.testing.expectEqualStrings("a.cif", config.path.?);
-    try std.testing.expectEqual(Action.version, parseArgs(&.{ "ztopo", "-V" }, &config));
+    try std.testing.expectEqualStrings("a.cif", config.paths.items[0]);
+    try std.testing.expectEqual(Action.version, parseArgs(arena.allocator(), &.{ "ztopo", "-V" }, &config));
 }
 
 test "radiusScale is a signed square root" {
@@ -801,8 +1006,10 @@ test "parseGrid" {
 }
 
 test "parseArgs: cycle options" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
     var config: Config = .{};
-    _ = parseArgs(&.{ "ztopo", "--cycles", "--raw-cycles", "--dim", "1", "--min-persistence", "2", "a.pdb" }, &config);
+    _ = parseArgs(arena.allocator(), &.{ "ztopo", "--cycles", "--raw-cycles", "--dim", "1", "--min-persistence", "2", "a.pdb" }, &config);
     try std.testing.expect(config.cycles and config.raw_cycles);
     try std.testing.expectEqual(@as(?u8, 1), config.dim);
 }

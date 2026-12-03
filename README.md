@@ -73,6 +73,15 @@ ztopo --atoms CA --radius 0 --stats structure.cif.gz
 With radius 0 the filtration value is the squared radius of the smallest
 empty circumsphere, the same convention as GUDHI's `AlphaComplex`.
 
+Several inputs are processed in parallel (`--jobs`, default all CPUs) and
+written as one table in input order with a leading `file` column; `--list
+FILE` reads more paths from a file. A file that cannot be analysed is
+reported on stderr and skipped, and the exit status is then 1:
+
+```bash
+ztopo --atoms CA --radius 0 --stats models/*.pdb > stats.tsv
+```
+
 Input is PDB or mmCIF (optionally gzipped), or a `.xyzr` text file with
 `x y z radius` per line. Run `ztopo --help` for the other selection options
 (model, hydrogens, HETATM, water, altloc) and `--probe`.
