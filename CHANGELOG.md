@@ -61,6 +61,10 @@
 - `--format json`: one JSON object per input or frame with the rows of the
   table.
 - `scripts/compare_traj.py` to check trajectory frames against mdtraj.
+- `vectorize.landscape` and `vectorize.silhouette` with `--landscape`,
+  `--layers`, `--silhouette` and `--power`: persistence landscapes and
+  silhouettes on a grid, checked against GUDHI
+  (`scripts/compare_landscape.py`).
 
 ### Changed
 

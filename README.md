@@ -72,6 +72,11 @@ plane, weighted by their persistence and sampled on an N x N grid over births
 `BLO..BHI` and persistence `0..PMAX`. The values are those of GUDHI's
 `PersistenceImage` with `weight = persistence` (`scripts/compare_image.py`).
 
+`--landscape LO:HI:N` and `--silhouette LO:HI:N` sample persistence landscapes
+(the `--layers` largest tent heights `min(t - birth, death - t)`) and
+silhouettes (the mean tent height weighted by persistence to the `--power`)
+on a grid. The values are GUDHI's divided by sqrt(2).
+
 `--distance REF` compares the diagram of each input with that of the
 structure `REF`, per dimension: the bottleneck distance, the 1-Wasserstein
 distance and the sliced Wasserstein distance (L-infinity ground metric, alpha
@@ -158,8 +163,8 @@ Done:
 - Analytic volume and surface area of the union of balls
 - Representative cycles for H1 and H2 pairs
 - Hodge and persistent Laplacian spectra (dense solver)
-- Atom selection by name, element and chain; summary statistics and Betti
-  curves of the diagram
+- Atom selection by name, element and chain; summary statistics, Betti
+  curves, persistence landscapes, silhouettes and images of the diagram
 - Trajectory input (XTC, TRR, DCD, NetCDF) and JSON output in the CLI
 
 Planned:

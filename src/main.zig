@@ -32,6 +32,13 @@ const usage_text =
     \\  --raw-cycles            With --cycles: do not shorten the H1 loops
     \\  --betti-curve <LO:HI:N> Report Betti numbers at N levels from LO to HI
     \\                          instead of pairs
+    \\  --landscape <LO:HI:N>   Report persistence landscapes at N levels: the
+    \\                          k-th largest tent height min(t - birth, death - t)
+    \\                          for k = 1..--layers, per dimension
+    \\  --layers <K>            Landscape layers of --landscape [5]
+    \\  --silhouette <LO:HI:N>  Report persistence silhouettes at N levels: the
+    \\                          mean tent height weighted by persistence^--power
+    \\  --power <P>             Weight exponent of --silhouette [1]
     \\  --laplacian <LO:HI:N>   Report the spectrum summary of the Hodge Laplacians
     \\                          L0, L1, L2 of the complex at N levels; above
     \\                          4000 simplices min and median are left out
@@ -106,6 +113,10 @@ const Config = struct {
     format: OutputFormat = .tsv,
     betti_curve: ?ztopo.vectorize.Grid = null,
     stats: bool = false,
+    landscape: ?ztopo.vectorize.Grid = null,
+    layers: usize = 5,
+    silhouette: ?ztopo.vectorize.Grid = null,
+    power: f64 = 1.0,
     image: ?ztopo.vectorize.ImageGrid = null,
     sigma: f64 = 1.0,
     distance: ?[]const u8 = null,
@@ -248,6 +259,19 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
         } else if (eql(u8, a, "--betti-curve")) {
             const v = nextValue(args, &i);
             config.betti_curve = parseGrid(v) orelse fail("invalid --betti-curve, expected LO:HI:N: {s}", .{v});
+        } else if (eql(u8, a, "--landscape")) {
+            const v = nextValue(args, &i);
+            config.landscape = parseGrid(v) orelse fail("invalid --landscape, expected LO:HI:N: {s}", .{v});
+        } else if (eql(u8, a, "--layers")) {
+            const v = nextValue(args, &i);
+            config.layers = std.fmt.parseInt(usize, v, 10) catch fail("invalid --layers: {s}", .{v});
+            if (config.layers == 0 or config.layers > 1000) fail("--layers must be between 1 and 1000", .{});
+        } else if (eql(u8, a, "--silhouette")) {
+            const v = nextValue(args, &i);
+            config.silhouette = parseGrid(v) orelse fail("invalid --silhouette, expected LO:HI:N: {s}", .{v});
+        } else if (eql(u8, a, "--power")) {
+            config.power = parseFloat(a, nextValue(args, &i));
+            if (config.power < 0.0) fail("--power must not be negative", .{});
         } else if (eql(u8, a, "--cycles")) {
             config.cycles = true;
         } else if (eql(u8, a, "--raw-cycles")) {
@@ -322,8 +346,8 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, config: *Config
             config.paths.append(arena, a) catch fail("out of memory", .{});
         }
     }
-    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles) + @intFromBool(config.laplacian != null) + @intFromBool(config.image != null) + @intFromBool(config.distance != null);
-    if (modes > 1) fail("--voids, --cycles, --betti-curve, --image, --distance, --laplacian and --stats are exclusive", .{});
+    const modes = @as(u8, @intFromBool(config.voids)) + @intFromBool(config.betti_curve != null) + @intFromBool(config.stats) + @intFromBool(config.cycles) + @intFromBool(config.laplacian != null) + @intFromBool(config.image != null) + @intFromBool(config.distance != null) + @intFromBool(config.landscape != null) + @intFromBool(config.silhouette != null);
+    if (modes > 1) fail("--voids, --cycles, --betti-curve, --landscape, --silhouette, --image, --distance, --laplacian and --stats are exclusive", .{});
     if (config.image) |*image| image.sigma = config.sigma;
     if (config.rips != null) {
         if (config.voids or config.measure) fail("--voids and --measure need the alpha complex, not --rips", .{});
@@ -583,6 +607,87 @@ fn writeBettiCurve(
 
 /// One row per homology dimension: the image row by row, the persistence
 /// sample `j` outermost (`p<j>_b<i>`).
+/// The pairs on the scale of the grids: with `--grid-scale radius` births
+/// and deaths become signed radii. Caller frees the result.
+fn gridPairs(allocator: std.mem.Allocator, pairs: []const ztopo.persistence.Pair, config: Config) ![]ztopo.persistence.Pair {
+    const mapped = try allocator.dupe(ztopo.persistence.Pair, pairs);
+    if (config.grid_scale == .radius) {
+        for (mapped) |*p| {
+            p.birth = radiusScale(p.birth);
+            if (!p.isEssential()) p.death = radiusScale(p.death);
+        }
+    }
+    return mapped;
+}
+
+/// The first two columns of a row sampled at grid value `x`: the
+/// filtration value and its radius.
+fn writeLevel(w: *std.Io.Writer, x: f64, config: Config) !void {
+    const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+    const value = if (config.grid_scale == .radius) x * @abs(x) else x;
+    const radius = if (config.grid_scale == .radius) x else radiusOf(config, x);
+    try w.printFloat(value, prec);
+    try w.writeByte('\t');
+    try w.printFloat(radius, prec);
+}
+
+fn writeLandscape(
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    pairs: []const ztopo.persistence.Pair,
+    grid: ztopo.vectorize.Grid,
+    config: Config,
+) !void {
+    const mapped = try gridPairs(allocator, pairs, config);
+    defer allocator.free(mapped);
+    const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+    try w.print("dim\t{s}\tradius", .{valueName(config)});
+    for (1..config.layers + 1) |k| try w.print("\tl{d}", .{k});
+    try w.writeByte('\n');
+    for (0..ztopo.vectorize.dims) |dim| {
+        if (!reportsDim(config, dim)) continue;
+        const values = try ztopo.vectorize.landscape(allocator, mapped, @intCast(dim), grid, config.layers);
+        defer allocator.free(values);
+        for (0..grid.n) |i| {
+            try w.print("{d}\t", .{dim});
+            try writeLevel(w, grid.at(i), config);
+            for (0..config.layers) |k| {
+                try w.writeByte('\t');
+                try w.printFloat(values[k * grid.n + i], prec);
+            }
+            try w.writeByte('\n');
+        }
+    }
+}
+
+fn writeSilhouette(
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    pairs: []const ztopo.persistence.Pair,
+    grid: ztopo.vectorize.Grid,
+    config: Config,
+) !void {
+    const mapped = try gridPairs(allocator, pairs, config);
+    defer allocator.free(mapped);
+    const values = try ztopo.vectorize.silhouette(allocator, mapped, grid, config.power);
+    defer allocator.free(values);
+    const prec: std.fmt.Number = .{ .mode = .decimal, .precision = config.precision };
+    try w.print("{s}\tradius", .{valueName(config)});
+    for (0..ztopo.vectorize.dims) |dim| {
+        if (reportsDim(config, dim)) try w.print("\ts{d}", .{dim});
+    }
+    try w.writeByte('\n');
+    for (values, 0..) |row, i| {
+        try writeLevel(w, grid.at(i), config);
+        for (row, 0..) |v, dim| {
+            if (!reportsDim(config, dim)) continue;
+            try w.writeByte('\t');
+            try w.printFloat(v, prec);
+        }
+        try w.writeByte('\n');
+    }
+}
+
 fn writeImage(
     allocator: std.mem.Allocator,
     w: *std.Io.Writer,
@@ -942,6 +1047,10 @@ fn analyzePoints(
         n_voids = try writeVoids(w, atoms, found.items, config);
     } else if (config.betti_curve) |grid| {
         try writeBettiCurve(allocator, w, analysis.homology.pairs, grid, config);
+    } else if (config.landscape) |grid| {
+        try writeLandscape(allocator, w, analysis.homology.pairs, grid, config);
+    } else if (config.silhouette) |grid| {
+        try writeSilhouette(allocator, w, analysis.homology.pairs, grid, config);
     } else if (config.stats) {
         try writeStats(w, analysis.homology.pairs, config);
     } else if (config.image) |grid| {
@@ -996,6 +1105,8 @@ fn analyzePoints(
         if (config.voids) {
             try log.print("voids reported: {d}\n", .{n_voids});
         } else if (config.betti_curve) |grid| {
+            try log.print("levels reported: {d}\n", .{grid.n});
+        } else if (config.landscape orelse config.silhouette) |grid| {
             try log.print("levels reported: {d}\n", .{grid.n});
         } else if (config.stats or config.laplacian != null or config.image != null or config.distance != null) {
             // The table is the report.
@@ -1428,6 +1539,22 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = table_json;
+}
+
+test "parseArgs: landscape and silhouette options" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var config: Config = .{};
+    const args = [_][]const u8{ "ztopo", "a.pdb", "--landscape", "0:4:5", "--layers", "3" };
+    try std.testing.expectEqual(Action.run, parseArgs(arena.allocator(), &args, &config));
+    try std.testing.expectEqual(@as(u32, 5), config.landscape.?.n);
+    try std.testing.expectEqual(@as(usize, 3), config.layers);
+
+    var other: Config = .{};
+    const args2 = [_][]const u8{ "ztopo", "a.pdb", "--silhouette", "-1:1:3", "--power", "2" };
+    try std.testing.expectEqual(Action.run, parseArgs(arena.allocator(), &args2, &other));
+    try std.testing.expectEqual(@as(f64, 2.0), other.power);
+    try std.testing.expect(other.silhouette != null);
 }
 
 test "Trajectory.formatOf: by extension" {

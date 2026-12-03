@@ -1,9 +1,10 @@
 //! Fixed-size summaries of a persistence diagram.
 //!
 //! Betti curves sample the Betti numbers on a grid of filtration levels;
-//! `Stats` condenses the finite pairs of one dimension into a few numbers.
-//! Both are the usual inputs of machine-learning models built on persistent
-//! homology.
+//! `Stats` condenses the finite pairs of one dimension into a few numbers;
+//! persistence landscapes, silhouettes and images turn the pairs into
+//! functions sampled on a grid. These are the usual inputs of
+//! machine-learning models built on persistent homology.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -124,6 +125,93 @@ pub fn stats(pairs: []const Pair, min_persistence: f64) [dims]Stats {
         d.entropy -= q * @log(q);
     }
     return s;
+}
+
+/// Height at `t` of the tent of a finite pair: `min(t - birth, death - t)`
+/// where that is positive, else 0.
+fn tent(p: Pair, t: f64) f64 {
+    return @max(0.0, @min(t - p.birth, p.death - t));
+}
+
+/// Finite pairs of positive persistence are the ones with a tent.
+fn hasTent(p: Pair) bool {
+    return !p.isEssential() and std.math.isFinite(p.death) and p.death > p.birth;
+}
+
+/// Persistence landscapes (Bubenik 2015) of the finite pairs of dimension
+/// `dim`: `out[k * grid.n + i]` is the `(k + 1)`-th largest tent height at
+/// `grid.at(i)` for `k < layers`, 0 where fewer tents are alive. Essential
+/// pairs have no tent. GUDHI's `Landscape` returns these values times
+/// sqrt(2). Caller frees the result.
+pub fn landscape(allocator: Allocator, pairs: []const Pair, dim: u8, grid: Grid, layers: usize) Allocator.Error![]f64 {
+    std.debug.assert(grid.n >= 1 and grid.hi >= grid.lo);
+    const n: usize = grid.n;
+    const out = try allocator.alloc(f64, layers * n);
+    errdefer allocator.free(out);
+    @memset(out, 0.0);
+    if (layers == 0) return out;
+
+    // The `layers` largest heights at one sample, largest first.
+    const top = try allocator.alloc(f64, layers);
+    defer allocator.free(top);
+    // Pairs sorted by birth, so the tents alive at a sample form a window.
+    var finite: std.ArrayList(Pair) = .empty;
+    defer finite.deinit(allocator);
+    for (pairs) |p| {
+        if (p.dim == dim and hasTent(p)) try finite.append(allocator, p);
+    }
+    std.mem.sort(Pair, finite.items, {}, struct {
+        fn lessThan(_: void, a: Pair, b: Pair) bool {
+            return a.birth < b.birth;
+        }
+    }.lessThan);
+
+    for (0..n) |i| {
+        const t = grid.at(i);
+        @memset(top, 0.0);
+        for (finite.items) |p| {
+            if (p.birth >= t) break;
+            const h = tent(p, t);
+            if (h <= top[layers - 1]) continue;
+            // Insert into the sorted `top`, dropping the smallest.
+            var k = layers - 1;
+            while (k > 0 and top[k - 1] < h) : (k -= 1) top[k] = top[k - 1];
+            top[k] = h;
+        }
+        for (0..layers) |k| out[k * n + i] = top[k];
+    }
+    return out;
+}
+
+/// Persistence silhouettes (Chazal et al. 2014): per dimension the average
+/// of the tents of the finite pairs, each weighted by its persistence to
+/// the power `power`. `out[i][d]` is the value at `grid.at(i)`; a dimension
+/// without finite pairs is 0 everywhere. `power = 0` weights all pairs
+/// alike, large powers approach the first landscape. GUDHI's `Silhouette`
+/// returns these values times sqrt(2). Caller frees the result.
+pub fn silhouette(allocator: Allocator, pairs: []const Pair, grid: Grid, power: f64) Allocator.Error![][dims]f64 {
+    std.debug.assert(grid.n >= 1 and grid.hi >= grid.lo);
+    const out = try allocator.alloc([dims]f64, grid.n);
+    @memset(out, @splat(0.0));
+    var total: [dims]f64 = @splat(0.0);
+    for (pairs) |p| {
+        if (p.dim >= dims or !hasTent(p)) continue;
+        const weight = std.math.pow(f64, p.death - p.birth, power);
+        total[p.dim] += weight;
+        // Only the samples strictly inside (birth, death) see the tent.
+        var i = grid.firstAtLeast(p.birth);
+        while (i < grid.n) : (i += 1) {
+            const t = grid.at(i);
+            if (t >= p.death) break;
+            out[i][p.dim] += weight * tent(p, t);
+        }
+    }
+    for (out) |*row| {
+        for (row, total) |*v, sum| {
+            if (sum > 0.0) v.* /= sum;
+        }
+    }
+    return out;
 }
 
 /// Sampling of the (birth, persistence) plane for `persistenceImage`.
@@ -301,4 +389,67 @@ test "persistenceImage: pairs add up" {
     const iab = try persistenceImage(testing.allocator, &both, grid);
     defer for (iab) |image| testing.allocator.free(image);
     for (iab[0], ia[0], ib[0]) |s, x, y| try testing.expectApproxEqAbs(x + y, s, 1e-15);
+}
+
+test "landscape: layers are the sorted tent heights" {
+    const allocator = std.testing.allocator;
+    const pairs = [_]Pair{
+        pair(1, 0.0, 4.0),
+        pair(1, 1.0, 3.0),
+        pair(1, 0.0, std.math.inf(f64)),
+        pair(2, 0.0, 10.0),
+    };
+    const grid: Grid = .{ .lo = 0.0, .hi = 4.0, .n = 5 };
+    const l = try landscape(allocator, &pairs, 1, grid, 3);
+    defer allocator.free(l);
+    // t = 0, 1, 2, 3, 4
+    try std.testing.expectEqualSlices(f64, &.{ 0.0, 1.0, 2.0, 1.0, 0.0 }, l[0..5]);
+    try std.testing.expectEqualSlices(f64, &.{ 0.0, 0.0, 1.0, 0.0, 0.0 }, l[5..10]);
+    try std.testing.expectEqualSlices(f64, &.{ 0.0, 0.0, 0.0, 0.0, 0.0 }, l[10..15]);
+
+    const none = try landscape(allocator, &pairs, 0, grid, 2);
+    defer allocator.free(none);
+    for (none) |v| try std.testing.expectEqual(@as(f64, 0.0), v);
+}
+
+test "landscape: matches a brute-force sort" {
+    const allocator = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    var pairs: [200]Pair = undefined;
+    for (&pairs) |*p| {
+        const birth = random.float(f64) * 10.0;
+        p.* = pair(1, birth, birth + random.float(f64) * 5.0);
+    }
+    const grid: Grid = .{ .lo = -1.0, .hi = 16.0, .n = 60 };
+    const layers = 7;
+    const l = try landscape(allocator, &pairs, 1, grid, layers);
+    defer allocator.free(l);
+    var heights: [pairs.len]f64 = undefined;
+    for (0..grid.n) |i| {
+        for (pairs, &heights) |p, *h| h.* = tent(p, grid.at(i));
+        std.mem.sort(f64, &heights, {}, std.sort.desc(f64));
+        for (0..layers) |k| try std.testing.expectEqual(heights[k], l[k * grid.n + i]);
+    }
+}
+
+test "silhouette: weighted average of the tents" {
+    const allocator = std.testing.allocator;
+    const pairs = [_]Pair{
+        pair(1, 0.0, 4.0),
+        pair(1, 1.0, 3.0),
+        pair(1, 0.0, std.math.inf(f64)),
+    };
+    const grid: Grid = .{ .lo = 0.0, .hi = 4.0, .n = 5 };
+    // Weights 4 and 2: at t = 2 the tents are 2 and 1.
+    const s = try silhouette(allocator, &pairs, grid, 1.0);
+    defer allocator.free(s);
+    try std.testing.expectApproxEqAbs((4.0 * 2.0 + 2.0 * 1.0) / 6.0, s[2][1], 1e-12);
+    try std.testing.expectApproxEqAbs(4.0 * 1.0 / 6.0, s[1][1], 1e-12);
+    try std.testing.expectEqual(@as(f64, 0.0), s[0][1]);
+    try std.testing.expectEqual(@as(f64, 0.0), s[2][0]);
+    // Equal weights with power 0.
+    const flat = try silhouette(allocator, &pairs, grid, 0.0);
+    defer allocator.free(flat);
+    try std.testing.expectApproxEqAbs(1.5, flat[2][1], 1e-12);
 }
