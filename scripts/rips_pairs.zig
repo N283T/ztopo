@@ -2,10 +2,15 @@
 //!
 //! Usage (from the repository root):
 //!     zig run -O ReleaseFast --dep ztopo -Mroot=scripts/rips_pairs.zig -Mztopo=src/root.zig -- \
-//!         POINTS MAX_EDGE_LENGTH MAX_DIM [MAX_SIMPLICES]
+//!         [--fast] POINTS MAX_EDGE_LENGTH MAX_DIM [MAX_SIMPLICES]
 //!
 //! POINTS has one `x y z` per line (`#` starts a comment). Pairs go to stdout
 //! as `dim<TAB>birth<TAB>death`; counts and timings go to stderr.
+//!
+//! By default the filtration is built (`rips.build`) and reduced with
+//! `persistence.compute`, and every pair is printed. With `--fast` the pairs
+//! come from `rips.pairs`, which reports only dimensions below MAX_DIM and
+//! pairs with death > birth; MAX_SIMPLICES is then `Options.max_stored`.
 
 const std = @import("std");
 const ztopo = @import("ztopo");
@@ -15,9 +20,11 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const args_z = try init.minimal.args.toSlice(arena);
-    const args: []const []const u8 = @ptrCast(args_z);
+    var args: []const []const u8 = @ptrCast(args_z);
+    const fast = args.len > 1 and std.mem.eql(u8, args[1], "--fast");
+    if (fast) args = args[1..];
     if (args.len < 4 or args.len > 5) {
-        std.debug.print("usage: rips_pairs POINTS MAX_EDGE_LENGTH MAX_DIM [MAX_SIMPLICES]\n", .{});
+        std.debug.print("usage: rips_pairs [--fast] POINTS MAX_EDGE_LENGTH MAX_DIM [MAX_SIMPLICES]\n", .{});
         std.process.exit(2);
     }
 
@@ -42,7 +49,26 @@ pub fn main(init: std.process.Init) !void {
         .max_edge_length = try std.fmt.parseFloat(f64, args[2]),
         .max_dim = try std.fmt.parseInt(u8, args[3], 10),
     };
-    if (args.len == 5) options.max_simplices = try std.fmt.parseInt(usize, args[4], 10);
+    if (args.len == 5) {
+        const limit = try std.fmt.parseInt(usize, args[4], 10);
+        options.max_simplices = limit;
+        options.max_stored = limit;
+    }
+
+    var buffer: [64 * 1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+    const w = &stdout.interface;
+
+    if (fast) {
+        const t0 = std.Io.Clock.awake.now(io);
+        const pairs = try ztopo.rips.pairs(gpa, points.items, options);
+        defer gpa.free(pairs);
+        const t1 = std.Io.Clock.awake.now(io);
+        for (pairs) |p| try w.print("{d}\t{e}\t{e}\n", .{ p.dim, p.birth, p.death });
+        try w.flush();
+        std.debug.print("points={d} pairs={d} persistence_ms={d:.1}\n", .{ points.items.len, pairs.len, ms(t0.durationTo(t1)) });
+        return;
+    }
 
     const t0 = std.Io.Clock.awake.now(io);
     var filtration = try ztopo.rips.build(gpa, points.items, options);
@@ -52,9 +78,6 @@ pub fn main(init: std.process.Init) !void {
     defer homology.deinit(gpa);
     const t2 = std.Io.Clock.awake.now(io);
 
-    var buffer: [64 * 1024]u8 = undefined;
-    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
-    const w = &stdout.interface;
     for (homology.pairs) |p| try w.print("{d}\t{e}\t{e}\n", .{ p.dim, p.birth, p.death });
     try w.flush();
 

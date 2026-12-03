@@ -1,8 +1,12 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["gudhi", "numpy"]
+# ///
 """Compare ztopo's Vietoris-Rips persistence against GUDHI's RipsComplex.
 
 Usage:
-    uv run --with gudhi --with numpy scripts/compare_rips.py \
-        [--max-edge-length L ...] [--max-dim D ...] INPUT...
+    uv run scripts/compare_rips.py [--max-edge-length L ...] [--max-dim D ...] \
+        [--path matrix|fast|both] INPUT...
 
 Each INPUT is a PDB file (C-alpha atoms of the first model), a text file of
 `x y z` rows, or `random:N:SEED[:SIDE]` for N uniform points in a cube.
@@ -13,6 +17,12 @@ ztopo is driven through scripts/rips_pairs.zig, built once with
 distance per homology dimension below max_dim (the top dimension is not
 meaningful); essential classes are
 compared by birth. Simplex counts are compared too.
+
+`--path` picks the ztopo computation: `matrix` builds the filtration and
+reduces its boundary matrix (`rips.build` + `persistence.compute`), `fast`
+uses `rips.pairs` (no simplex count to compare), and `both` (the default)
+runs the two and also requires their diagrams (dimensions below max_dim,
+death > birth) to be identical, bit for bit.
 """
 
 from __future__ import annotations
@@ -94,14 +104,21 @@ def gudhi_run(points: np.ndarray, threshold: float, max_dim: int):
 
 
 def ztopo_run(
-    binary: Path, workdir: Path, points: np.ndarray, threshold: float, max_dim: int
+    binary: Path,
+    workdir: Path,
+    points: np.ndarray,
+    threshold: float,
+    max_dim: int,
+    fast: bool,
 ):
     path = workdir / "points.xyz"
     with open(path, "w") as handle:
         for x, y, z in points:
             handle.write(f"{float(x)!r} {float(y)!r} {float(z)!r}\n")
     proc = subprocess.run(
-        [str(binary), str(path), repr(threshold), str(max_dim), str(2**32)],
+        [str(binary)]
+        + (["--fast"] if fast else [])
+        + [str(path), repr(threshold), str(max_dim), str(2**32)],
         check=True,
         capture_output=True,
         text=True,
@@ -110,8 +127,13 @@ def ztopo_run(
     for line in proc.stdout.splitlines():
         dim, birth, death = line.split("\t")
         pairs.append((int(dim), float(birth), float(death)))
-    total = int(re.search(r"total=(\d+)", proc.stderr).group(1))
+    found = re.search(r"total=(\d+)", proc.stderr)
+    total = int(found.group(1)) if found else None
     return pairs, total, proc.stderr.strip()
+
+
+def exact_diagram(pairs, max_dim: int):
+    return sorted(p for p in pairs if p[0] < max_dim and p[2] > p[1])
 
 
 def compare(a, b, max_dim: int, min_persistence: float, tol: float) -> tuple[bool, str]:
@@ -149,7 +171,9 @@ def main() -> int:
     parser.add_argument("--max-dim", type=int, nargs="+", default=[2, 3])
     parser.add_argument("--min-persistence", type=float, default=1e-9)
     parser.add_argument("--tol", type=float, default=1e-9)
+    parser.add_argument("--path", choices=["matrix", "fast", "both"], default="both")
     args = parser.parse_args()
+    paths = {"matrix": [False], "fast": [True], "both": [False, True]}[args.path]
 
     failed = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -162,20 +186,31 @@ def main() -> int:
                 args.max_edge_length, args.max_dim
             ):
                 g_pairs, g_total = gudhi_run(points, threshold, max_dim)
-                z_pairs, z_total, stats = ztopo_run(
-                    binary, workdir, points, threshold, max_dim
-                )
-                ok, note = compare(
-                    g_pairs, z_pairs, max_dim, args.min_persistence, args.tol
-                )
-                if g_total != z_total:
-                    ok = False
-                    note += f"  simplices gudhi={g_total} ztopo={z_total}"
-                failed += not ok
-                print(
-                    f"{'OK  ' if ok else 'FAIL'} {name} n={len(points)} L={threshold:g} d={max_dim} "
-                    f"simplices={z_total}  {note}"
-                )
+                diagrams = []
+                for fast in paths:
+                    z_pairs, z_total, stats = ztopo_run(
+                        binary, workdir, points, threshold, max_dim, fast
+                    )
+                    diagrams.append(exact_diagram(z_pairs, max_dim))
+                    ok, note = compare(
+                        g_pairs, z_pairs, max_dim, args.min_persistence, args.tol
+                    )
+                    if z_total is not None and g_total != z_total:
+                        ok = False
+                        note += f"  simplices gudhi={g_total} ztopo={z_total}"
+                    failed += not ok
+                    print(
+                        f"{'OK  ' if ok else 'FAIL'} {'fast  ' if fast else 'matrix'} {name} "
+                        f"n={len(points)} L={threshold:g} d={max_dim} "
+                        f"simplices={g_total}  {note}"
+                    )
+                if len(diagrams) == 2:
+                    same = diagrams[0] == diagrams[1]
+                    failed += not same
+                    print(
+                        f"{'OK  ' if same else 'FAIL'} matrix == fast: {len(diagrams[0])} pairs "
+                        f"{'identical' if same else 'differ'}"
+                    )
     return 1 if failed else 0
 
 
