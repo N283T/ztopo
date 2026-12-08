@@ -55,6 +55,11 @@ const Facet = extern struct {
 /// `facet << 2 | position of that ridge in the neighbor`.
 const Links = [4]u32;
 
+/// Facet ids must fit in 30 bits for the packing above. Points are limited
+/// to 2^26, but a 4-polytope can have quadratically many facets, so
+/// `newFacet` gives up (the caller falls back to Quickhull) at this count.
+const max_facets: u32 = 1 << 30;
+
 const Abort = error{Tie};
 
 const Builder = struct {
@@ -76,6 +81,8 @@ const Builder = struct {
     /// Some live finite facet near the last insertion, where walks start.
     hint: u32 = 0,
     stamp: u32 = 0,
+    /// `max_facets`, lowered only by tests.
+    facet_limit: u32 = max_facets,
 
     const Horizon = struct { facet: u32, pos: u8, nbr: u32 };
 
@@ -158,7 +165,7 @@ const Builder = struct {
         return v[0] != b.inf and v[1] != b.inf and v[2] != b.inf and v[3] != b.inf;
     }
 
-    fn newFacet(b: *Builder, v: [4]u32) Allocator.Error!u32 {
+    fn newFacet(b: *Builder, v: [4]u32) (Abort || Allocator.Error)!u32 {
         var f: Facet = .{ .normal = @splat(0), .err = 0, .verts = v, .mark = 0 };
         if (b.isFinite(v)) {
             const plane = predicates.Plane4.normalWithBound(b.lifted[v[0]], b.lifted[v[1]], b.lifted[v[2]], b.lifted[v[3]]);
@@ -169,6 +176,7 @@ const Builder = struct {
             b.facets.items[slot] = f;
             return slot;
         }
+        if (b.facets.items.len >= b.facet_limit) return error.Tie;
         try b.facets.append(b.allocator, f);
         try b.links.append(b.allocator, undefined);
         return @intCast(b.facets.items.len - 1);
@@ -176,7 +184,7 @@ const Builder = struct {
 
     /// The hull of a tetrahedron and the point at infinity: one finite and
     /// four infinite facets.
-    fn start(b: *Builder, tet: [4]u32) Allocator.Error!void {
+    fn start(b: *Builder, tet: [4]u32) (Abort || Allocator.Error)!void {
         const simplex = [5]u32{ tet[0], tet[1], tet[2], tet[3], b.inf };
         // orient4d(a, b, c, d, inf) has the sign of orient3d(a, b, c, d).
         const orientation = predicates.orient3d(b.xyz(tet[0]), b.xyz(tet[1]), b.xyz(tet[2]), b.xyz(tet[3]));
@@ -550,18 +558,27 @@ pub fn radixSortHigh(keys: []u64, tmp: []u64) void {
 /// are then the lower facets of the input's hull, which Quickhull also
 /// returns (Quickhull's choices only matter on non-simplicial faces).
 pub fn build(allocator: Allocator, lifted: []const Vec4) Allocator.Error!?[][4]u32 {
+    return buildLimited(allocator, lifted, max_facets);
+}
+
+fn buildLimited(allocator: Allocator, lifted: []const Vec4, facet_limit: u32) Allocator.Error!?[][4]u32 {
+    std.debug.assert(facet_limit <= max_facets);
     const n = lifted.len;
     if (n < 5 or n > (1 << 26)) return null;
     const order = try insertionOrder(allocator, lifted);
     defer allocator.free(order);
 
-    var b: Builder = .{ .allocator = allocator, .lifted = lifted, .inf = @intCast(n) };
+    var b: Builder = .{ .allocator = allocator, .lifted = lifted, .inf = @intCast(n), .facet_limit = facet_limit };
     defer b.deinit();
-    try b.facets.ensureTotalCapacity(allocator, 7 * n + 64);
-    try b.links.ensureTotalCapacity(allocator, 7 * n + 64);
+    const reserve = @min(7 * n + 64, facet_limit);
+    try b.facets.ensureTotalCapacity(allocator, reserve);
+    try b.links.ensureTotalCapacity(allocator, reserve);
 
     const tet = firstTetrahedron(&b, order) orelse return null;
-    try b.start(tet);
+    b.start(tet) catch |err| switch (err) {
+        error.Tie => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     for (order) |p| {
         if (p == tet[0] or p == tet[1] or p == tet[2] or p == tet[3]) continue;
         _ = b.insert(p) catch |err| switch (err) {
@@ -663,4 +680,24 @@ test "build: an exact lattice tie gives up" {
     }
     l[8] = .{ 0.5, 0.5, 0.5, 0.75 - 1.0 };
     try testing.expect(try build(testing.allocator, &l) == null);
+}
+
+test "build: gives up at the facet limit" {
+    var l: [200]Vec4 = undefined;
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = prng.random();
+    for (&l) |*x| {
+        const p = Vec3{ r.float(f64) * 10, r.float(f64) * 10, r.float(f64) * 10 };
+        x.* = .{ p[0], p[1], p[2], p[0] * p[0] + p[1] * p[1] + p[2] * p[2] };
+    }
+    const full = (try build(testing.allocator, &l)).?;
+    defer testing.allocator.free(full);
+    // Within the limit the result does not depend on it.
+    const roomy = (try buildLimited(testing.allocator, &l, 1 << 20)).?;
+    defer testing.allocator.free(roomy);
+    try testing.expectEqualSlices([4]u32, full, roomy);
+    // The initial hull needs five facets, the first insertion more.
+    for ([_]u32{ 0, 4, 5, @intCast(full.len / 2) }) |limit| {
+        try testing.expect(try buildLimited(testing.allocator, &l, limit) == null);
+    }
 }
