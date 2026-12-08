@@ -322,10 +322,17 @@ fn sortTets(allocator: Allocator, tets: [][4]u32, n: usize) Allocator.Error!void
         tmp[start[t[0]]] = t;
         start[t[0]] += 1;
     }
-    // start[v] is now the end of run v.
+    // start[v] is now the end of run v. Runs are short for most inputs,
+    // but one vertex can be in almost every tetrahedron (a point at the
+    // centre of a sphere of points), so long runs get an O(k log k) sort.
     var begin: usize = 0;
     for (start[0..n]) |end| {
         const run = tmp[begin..end];
+        begin = end;
+        if (run.len > 32) {
+            std.sort.pdq([4]u32, run, {}, lessTailCtx);
+            continue;
+        }
         var i: usize = 1;
         while (i < run.len) : (i += 1) {
             const x = run[i];
@@ -333,7 +340,6 @@ fn sortTets(allocator: Allocator, tets: [][4]u32, n: usize) Allocator.Error!void
             while (j > 0 and lessTail(x, run[j - 1])) : (j -= 1) run[j] = run[j - 1];
             run[j] = x;
         }
-        begin = end;
     }
     @memcpy(tets, tmp);
 }
@@ -553,6 +559,10 @@ inline fn lessTail(a: [4]u32, b: [4]u32) bool {
     const ka = @as(u64, a[1]) << 32 | a[2];
     const kb = @as(u64, b[1]) << 32 | b[2];
     return ka < kb or (ka == kb and a[3] < b[3]);
+}
+
+fn lessTailCtx(_: void, a: [4]u32, b: [4]u32) bool {
+    return lessTail(a, b);
 }
 
 fn lessTet(_: void, a: [4]u32, b: [4]u32) bool {
@@ -1090,6 +1100,32 @@ test "triangulate: the incremental path gives Quickhull's triangulation" {
             try expectSameAsQuickhull(pts, ws, .{});
         }
     }
+}
+
+test "triangulate: a vertex in every tetrahedron sorts like any other" {
+    // A point at the centre of a sphere of points is in all tetrahedra, so
+    // sortTets sees one run as long as the output.
+    const allocator = testing.allocator;
+    var rng = Rng{ .state = 77 };
+    const n = 2000;
+    const pts = try allocator.alloc(Vec3, n + 1);
+    defer allocator.free(pts);
+    const ws = try allocator.alloc(f64, n + 1);
+    defer allocator.free(ws);
+    @memset(ws, 0.0);
+    pts[0] = .{ 0, 0, 0 };
+    for (pts[1..]) |*p| {
+        var v: Vec3 = .{ rng.next() - 0.5, rng.next() - 0.5, rng.next() - 0.5 };
+        const len = @sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        for (&v) |*x| x.* *= 10.0 / len;
+        p.* = v;
+    }
+    try expectSameAsQuickhull(pts, ws, .{});
+    var tri = try triangulate(allocator, pts, ws, .{});
+    defer tri.deinit(allocator);
+    try testing.expect(tri.tets.len > 2 * n - 10);
+    for (tri.tets) |t| try testing.expectEqual(@as(u32, 0), t[0]);
+    for (tri.tets[1..], tri.tets[0 .. tri.tets.len - 1]) |b, a| try testing.expect(lessTet({}, a, b));
 }
 
 test "triangulate: lattices take the fallback and keep their result" {
