@@ -80,8 +80,18 @@
   Lanczos with a residual check, compared with the dense solver and scipy
   (`scripts/compare_laplacian_min.py`). `--laplacian` reports it; `--skip-min`
   leaves it out.
+- `regular.delaunay` (no weights slice) and `regular.Options.sort` (skip the
+  canonical order of the tetrahedra).
+- `zig build bench-triangulate`: timings of the triangulation alone on
+  structure files or random balls.
 
 ### Changed
+- The regular triangulation is built incrementally (spatially sorted
+  insertion, walking point location, exact visibility search) with
+  Quickhull as the fallback for exact ties; the tetrahedra and redundant
+  points are unchanged. About 3 times faster on a 17k-atom protein and 4
+  times on 238k atoms, with a fifth of the peak memory. `regular.verify`
+  is about 3 times faster with the same report.
 - `--rips` computes the diagram with `rips.pairs` unless the report needs the
   stored complex (`--cycles`, `--laplacian`, `--coeff` other than 2). Among
   simplices of equal length the birth and death atoms can differ from before;

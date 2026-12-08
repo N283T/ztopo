@@ -13,16 +13,17 @@
 //!
 //! The visible region is found by walking to the tetrahedron that contains
 //! the point (orient3d) and searching outward from there with the same
-//! exact "strictly above" test as `quickhull4d` (the cached filter plane of
-//! `predicates.Plane4`, then the exact orient4d). The point order is a
-//! biased randomized insertion order (BRIO): random rounds of doubling size,
-//! each sorted along a Hilbert curve, so the walks are short.
+//! exact "strictly above" test as `quickhull4d` (a filter on a cached facet
+//! plane, then the exact orient4d). The point order is a biased randomized
+//! insertion order (BRIO): random rounds of doubling size, each sorted
+//! along a Hilbert curve, so the walks are short.
 //!
 //! Ties are not handled here: the first exact zero of a decision predicate
-//! (a point on a facet's hyperplane), or a final hull that is not strictly
-//! convex at some ridge, makes `build` return null and the caller falls back
-//! to Quickhull. Without ties the strictly convex simplicial hull is unique,
-//! so the tetrahedra are exactly the ones Quickhull finds; see `build`.
+//! (a point on a facet's hyperplane), or a ridge that is not strictly
+//! convex when it is made, makes `build` return null and the caller falls
+//! back to Quickhull. Without ties the strictly convex simplicial hull is
+//! unique, so the tetrahedra are exactly the ones Quickhull finds; see
+//! `build`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -38,10 +39,11 @@ const none: u32 = std.math.maxInt(u32);
 /// strictly outside. The filter data of a finite facet shares its cache
 /// line with the vertices; the neighbors live in a separate array.
 const Facet = extern struct {
-    /// `predicates.Plane4.normal`.
+    /// Unnormalized normal and filter coefficient from
+    /// `predicates.Plane4.normalWithBound`: the sign of
+    /// `dot(normal, x - v0)` is certain when it exceeds `err * |x - v0|_1`.
+    /// Zero for infinite facets.
     normal: [4]f64 align(64),
-    /// The largest of `predicates.Plane4.err`, rounded up: the filter bound
-    /// is `err * |x - v0|_1`, never below the per-coordinate bound.
     err: f64,
     verts: [4]u32,
     /// Insertion stamp of the last visibility test (see `findVisible`).
@@ -206,8 +208,9 @@ const Builder = struct {
         b.hint = ids[4];
     }
 
-    /// A facet that `p` is strictly above, or null if there is none (p is
-    /// inside the hull or on its boundary below... see `insert`).
+    /// A facet that `p` is strictly above (outside of), or null when p is
+    /// strictly inside the tetrahedron containing it in xyz: its lift is
+    /// then over the lower hull, so it is inside the hull for good.
     fn locate(b: *Builder, p: u32) Abort!?u32 {
         const q = b.xyz(p);
         var t = b.hint;
@@ -537,13 +540,15 @@ pub fn radixSortHigh(keys: []u64, tmp: []u64) void {
 /// points must be affinely independent in xyz, else null as well.
 ///
 /// Why the result equals Quickhull's: every decision is an exact sign, and
-/// any zero aborts, so the structure is a correct hull of the inserted
+/// any zero aborts (except a point straight below a hull vertex, see
+/// `buriesVertex`), so the structure is a correct hull of the inserted
 /// points plus the point at infinity, and points left out were strictly
-/// inside when tested (the hull only grows). The final check makes every
-/// ridge strictly convex, so all faces are simplicial and the hull is
-/// determined by its vertex set, the extreme points. Its finite facets are
-/// then the lower facets of the input's hull, which Quickhull also returns
-/// (Quickhull's choices only matter on non-simplicial faces).
+/// inside when tested (the hull only grows). Every ridge was certified
+/// strictly convex when it was made (`certify`) and every finite facet is
+/// checked strictly lower below, so all faces are simplicial and the hull
+/// is determined by its vertex set, the extreme points. Its finite facets
+/// are then the lower facets of the input's hull, which Quickhull also
+/// returns (Quickhull's choices only matter on non-simplicial faces).
 pub fn build(allocator: Allocator, lifted: []const Vec4) Allocator.Error!?[][4]u32 {
     const n = lifted.len;
     if (n < 5 or n > (1 << 26)) return null;

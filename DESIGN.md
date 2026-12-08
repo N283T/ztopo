@@ -16,8 +16,8 @@ carrying their own triangulation.
    radius. Weights are `w = r^2`.
 3. **Regular triangulation.** Lift each atom to 4D as
    `(x, y, z, x^2 + y^2 + z^2 - w)` and take the lower convex hull. This is the
-   same 4D Quickhull approach `zpocket` uses for unweighted Delaunay; only the
-   lift changes. Atoms whose lifted point is not on the lower hull are
+   same lower hull `zpocket` used to compute with 4D Quickhull for
+   unweighted Delaunay; only the lift changes. Atoms whose lifted point is not on the lower hull are
    redundant (fully buried in the power diagram) and are reported as such.
 4. **Alpha complex.** Assign each simplex (vertex, edge, triangle,
    tetrahedron) its filtration value, handling attached vs. unattached
@@ -60,6 +60,34 @@ carrying their own triangulation.
   reported redundant, and coplanar facets may be adjacent (an arbitrary but
   valid triangulation of a non-simplicial face). Every input point that is
   a vertex of the lower hull is kept.
+- **Incremental construction, Quickhull as the reference.** The hull is
+  built by `incremental.zig` and Quickhull only runs when that path gives
+  up. Points are inserted in a biased randomized order (random rounds of
+  doubling size, each sorted along a Hilbert curve). Each insertion walks
+  to the tetrahedron containing the point (exact orient3d), collects the
+  facets the point is strictly above with the same filtered orient4d as
+  Quickhull, and replaces them by the cone over their horizon. The hull
+  carries a point at infinity straight up (CGAL's infinite vertex): its
+  facets join the triangles of the xyz hull boundary to it, and a point is
+  above one when it is strictly outside that triangle's plane, so points
+  outside the current hull need no special case. A point above no facet
+  is inside the current hull and so never a vertex. Quickhull's start
+  still decides which inputs count as full-dimensional, so both paths
+  fail on the same inputs. The incremental path aborts at the first exact
+  zero of a decision predicate (a point on a facet's hyperplane, which
+  includes every exact coplanarity on the xyz hull boundary, so lattices
+  take Quickhull), except a point straight below a hull vertex, which
+  buries that vertex and replaces its facets. Every ridge is certified
+  strictly convex once, when it is made (horizon ridges by the visibility
+  test itself, ridges between two cone facets by one more test), and
+  every tetrahedron strictly lower. Then all faces are simplicial, the hull
+  is the unique one of its vertex set (the extreme points), and its finite
+  facets are exactly the lower facets Quickhull returns. Without ties the
+  output is therefore identical to Quickhull's; with ties it is Quickhull's
+  because Quickhull computes it. Tested against a frozen copy of the
+  Quickhull-only code on random, weighted, probe-inflated, cospherical,
+  clustered, rounded, duplicated, integer, lattice, planar and protein
+  inputs.
 - **Flat inputs are triangulated in their affine hull.** When the points
   are exactly coplanar or collinear (or fewer than five), the lifted points
   span less than 4D and the hull code does not apply. Within the affine
@@ -141,10 +169,16 @@ carrying their own triangulation.
 - **Attachment tests are floating point.** A simplex whose opposite vertex
   lies within rounding of its orthosphere may be classified either way; the
   value then differs only by rounding, but the birth/death simplex can.
-- **Scaling.** The hull keeps per-facet outside sets and is no longer
-  quadratic: 17k atoms take about 0.2 s and 300k random balls about 9 s,
-  spread evenly over triangulation, verification, filtration and reduction.
-  Peak memory at 300k is about 2 GB and has not been profiled.
+- **Scaling.** The triangulation runs at about 650k atoms/s on one core
+  (ReleaseFast, Apple M4; `zig build bench-triangulate`): 25 ms for 17k
+  atoms, 0.36 s for 238k, 0.5 s for 300k random balls, with a peak of
+  about 220 MB at 300k. `regular.verify` takes about a quarter of that.
+  Quickhull alone was 3 to 4 times slower and peaked near 1 GB. Most of the
+  remaining time is the visibility search and cone construction (one
+  filtered orient4d per tested facet, one plane per new facet); the next
+  step would be parallel insertion, not more constant-factor work. The
+  rest of the pipeline (filtration, reduction) now dominates for whole
+  structures.
 - **Features.** Voids at a level are the components of empty tetrahedra
   that do not reach the hull boundary (`voids.zig`); their count equals b2
   and each maps to its H2 pair through its last tetrahedron. Reported volume
