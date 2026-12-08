@@ -37,6 +37,7 @@ const Allocator = std.mem.Allocator;
 const persistence = @import("persistence.zig");
 const regular = @import("regular.zig");
 const alpha = @import("alpha.zig");
+const ortho = @import("ortho.zig");
 
 pub const Vec3 = regular.Vec3;
 
@@ -48,6 +49,12 @@ pub const Measure = struct {
     /// Per input point contributions (0 for redundant points); sums equal the totals.
     atom_area: []f64,
     atom_volume: []f64,
+    /// Tetrahedra of the complex whose orthocenters could not be computed
+    /// to `ortho.tolerance`, or whose orthosphere has positive power (the
+    /// simplices do not form the dual complex of these balls). Zero means
+    /// the result is exact up to rounding, given that the filtration's own
+    /// `alpha.Filtration.uncertain` is zero too.
+    uncertain: u32 = 0,
 
     pub fn deinit(self: *Measure, allocator: Allocator) void {
         allocator.free(self.atom_area);
@@ -70,6 +77,14 @@ fn dot(a: Vec3, b: Vec3) f64 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+fn dot2(a: Vec3) f64 {
+    return dot(a, a);
+}
+
+fn cross(a: Vec3, b: Vec3) Vec3 {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+}
+
 // ===== Closed forms on one ball =====
 
 /// Area of the part of a sphere of radius `r` beyond a plane at signed
@@ -90,7 +105,7 @@ const AreaVolume = struct { area: f64, volume: f64 };
 
 /// Area and volume of the intersection of two caps of a ball of radius `r`
 /// centered at the origin: `{x : x.u1 >= h1, x.u2 >= h2}` for unit vectors
-/// `u1`, `u2` with `u1.u2 = cos_t`.
+/// `u1`, `u2` at angle `theta`.
 ///
 /// Area by Gauss-Bonnet on the digon bounded by the two circle arcs: the
 /// arc of circle `a` inside the other cap spans the angle `psi_a` and has
@@ -99,29 +114,36 @@ const AreaVolume = struct { area: f64, volume: f64 };
 /// the line shared by the two planes, so only the spherical patch and its
 /// vector area (minus that of the two circular segments) contribute.
 ///
+/// The angle is passed rather than its cosine, and every quantity is
+/// written without cancellation for nearly identical circles (two balls
+/// almost at the same place cutting a third): `1 - cos(theta)` as
+/// `2 sin^2(theta / 2)`, and the corner angle by atan2 instead of acos.
+/// With the cosine, `1 - cos^2` lost all digits at angles near 1e-8 and
+/// the crossing points of the circles, hence the area, were wrong.
+///
 /// When the two circles do not cross (nested, disjoint or complementary
 /// caps) the clamped expressions reduce to the correct limits.
-fn doubleCap(r: f64, h1_in: f64, h2_in: f64, cos_in: f64) AreaVolume {
+fn doubleCap(r: f64, h1_in: f64, h2_in: f64, theta_in: f64) AreaVolume {
     const h1 = std.math.clamp(h1_in, -r, r);
     const h2 = std.math.clamp(h2_in, -r, r);
-    const c = std.math.clamp(cos_in, -1.0, 1.0);
+    const theta = std.math.clamp(theta_in, 0.0, pi);
+    const c = @cos(theta);
+    const s = @sin(theta);
+    const half = @sin(0.5 * theta);
+    const one_minus_c = 2.0 * half * half;
     const rho1 = r * r - h1 * h1;
     const rho2 = r * r - h2 * h2;
 
     // Half chord of the two circles times sin(theta).
-    const chord = @sqrt(@max(0.0, r * r * (1.0 - c * c) - (h1 * h1 + h2 * h2 - 2.0 * h1 * h2 * c)));
-    const psi1 = 2.0 * std.math.atan2(chord, h2 - h1 * c);
-    const psi2 = 2.0 * std.math.atan2(chord, h1 - h2 * c);
+    const dh = h1 - h2;
+    const chord = @sqrt(@max(0.0, r * r * s * s - dh * dh - 2.0 * h1 * h2 * one_minus_c));
+    // h2 - h1 cos(theta), and h1 - h2 cos(theta).
+    const psi1 = 2.0 * std.math.atan2(chord, -dh + h1 * one_minus_c);
+    const psi2 = 2.0 * std.math.atan2(chord, dh + h2 * one_minus_c);
 
-    const num = r * r * c - h1 * h2;
-    const den = @sqrt(rho1 * rho2);
-    const cos_corner = if (den > 0.0)
-        std.math.clamp(num / den, -1.0, 1.0)
-    else if (num >= 0.0)
-        @as(f64, 1.0)
-    else
-        @as(f64, -1.0);
-    const beta = pi - std.math.acos(cos_corner);
+    // Angle between the circles where they cross: its cosine is
+    // (r^2 c - h1 h2) / (rho1 rho2)^(1/2) and its sine r chord / (rho1 rho2)^(1/2).
+    const beta = pi - std.math.atan2(r * chord, r * r * c - h1 * h2);
 
     const area = @max(0.0, 2.0 * r * r * beta - r * (h1 * psi1 + h2 * psi2));
     const seg1 = 0.5 * rho1 * (psi1 - @sin(psi1));
@@ -142,43 +164,172 @@ fn planeDistance(pi_: Vec3, wi: f64, pj: Vec3, wj: f64) ?f64 {
 }
 
 /// Interior dihedral angle of tetrahedron `a b c d` at edge `a b`.
+///
+/// The angle between `n_c = e x (c - a)` and `n_d = e x (d - a)`, with
+/// `e = b - a`. Each normal is formed from the edge end nearest to its
+/// point and the sine from `n_c x (e x (d - c))`, so the angle stays
+/// accurate when `c` or `d` nearly coincides with an end of the edge or
+/// with each other (balls almost at the same place); projecting `c - a`
+/// and `d - a` off the edge, as before, cancelled to a relative error of
+/// 1e-3 for points 1e-6 apart.
 fn dihedral(a: Vec3, b: Vec3, c: Vec3, d: Vec3) f64 {
     const e = sub(b, a);
-    const ee = dot(e, e);
-    if (!(ee > 0.0)) return 0.0;
-    const ac = sub(c, a);
-    const ad = sub(d, a);
-    // Components orthogonal to the edge.
-    const cos_part = dot(ac, ad) - dot(ac, e) * dot(ad, e) / ee;
-    const sin_part = @abs(regular.volume6(a, b, c, d)) / @sqrt(ee);
-    return std.math.atan2(sin_part, cos_part);
+    if (!(dot(e, e) > 0.0)) return 0.0;
+    const nc = cross(e, nearer(a, b, c));
+    const nd = cross(e, nearer(a, b, d));
+    const sin_part = @sqrt(dot2(cross(nc, cross(e, sub(d, c)))));
+    return std.math.atan2(sin_part, dot(nc, nd));
 }
+
+/// `p - a` or `p - b`, whichever end of the edge is nearer to `p`.
+fn nearer(a: Vec3, b: Vec3, p: Vec3) Vec3 {
+    const pa = sub(p, a);
+    const pb = sub(p, b);
+    return if (dot2(pb) < dot2(pa)) pb else pa;
+}
+
+const Parts = struct {
+    parts: [4]f64,
+    /// Every orthosphere was computed to `ortho.tolerance`.
+    reliable: bool,
+    /// The tetrahedron's own orthosphere: its power must be <= 0 in K.
+    sphere: ?ortho.Sphere,
+};
 
 /// Signed volumes of the four parts of tetrahedron `p` in the power cells of
 /// its vertices. The parts sum to the volume. Each part is the fan of
 /// simplices (vertex, edge orthocenter, triangle orthocenter, orthocenter),
 /// counted with sign so that orthocenters outside the tetrahedron are handled.
-fn powerParts(p: [4]Vec3, w: [4]f64) [4]f64 {
+fn powerParts(p: [4]Vec3, w: [4]f64) Parts {
     const total = regular.volume6(p[0], p[1], p[2], p[3]);
-    const even_split: [4]f64 = @splat(@abs(total) / 24.0);
-    const z = (regular.orthoSphere(&p, &w) orelse return even_split).center;
+    var out: Parts = .{ .parts = @splat(@abs(total) / 24.0), .reliable = false, .sphere = null };
+    const tet = ortho.orthoSphere(&p, &w) orelse return out;
+    out.sphere = tet;
+    var reliable = tet.reliable();
+    const z = tet.center;
 
+    // Orthocenters of the six edges and four triangles, each computed once.
+    // Triangle `l` is the one opposite vertex `l`.
+    var edge: [4][4]Vec3 = undefined;
+    for (0..4) |i| {
+        for (i + 1..4) |j| {
+            const s = ortho.orthoSphere(&.{ p[i], p[j] }, &.{ w[i], w[j] }) orelse return out;
+            reliable = reliable and s.reliable();
+            edge[i][j] = s.center;
+            edge[j][i] = s.center;
+        }
+    }
+    var face: [4]Vec3 = undefined;
+    for (0..4) |l| {
+        var fp: [3]Vec3 = undefined;
+        var fw: [3]f64 = undefined;
+        var m: usize = 0;
+        for (0..4) |c| {
+            if (c == l) continue;
+            fp[m] = p[c];
+            fw[m] = w[c];
+            m += 1;
+        }
+        const s = ortho.orthoSphere(&fp, &fw) orelse return out;
+        reliable = reliable and s.reliable();
+        face[l] = s.center;
+    }
+
+    // (i, j, k, l) is an even or odd permutation of (0, 1, 2, 3); its
+    // orientation is that of the tetrahedron times the parity, which keeps
+    // the signs consistent even for a nearly flat tetrahedron.
+    const positive = total >= 0.0;
     var parts: [4]f64 = @splat(0.0);
     for (0..4) |i| {
         for (0..4) |j| {
             if (j == i) continue;
-            const y = (regular.orthoSphere(&.{ p[i], p[j] }, &.{ w[i], w[j] }) orelse return even_split).center;
             for (0..4) |k| {
                 if (k == i or k == j) continue;
                 const l = 6 - i - j - k;
-                const cf = (regular.orthoSphere(&.{ p[i], p[j], p[k] }, &.{ w[i], w[j], w[k] }) orelse return even_split).center;
-                const orientation = regular.volume6(p[i], p[j], p[k], p[l]);
-                const piece = regular.volume6(p[i], y, cf, z) / 6.0;
-                parts[i] += if (orientation >= 0.0) piece else -piece;
+                const piece = regular.volume6(p[i], edge[i][j], face[l], z) / 6.0;
+                const even = permutationEven(.{ i, j, k, l });
+                parts[i] += if (even == positive) piece else -piece;
             }
         }
     }
-    return parts;
+    out.parts = parts;
+    out.reliable = reliable;
+    return out;
+}
+
+fn permutationEven(perm: [4]usize) bool {
+    var inversions: usize = 0;
+    for (0..4) |a| {
+        for (a + 1..4) |b| {
+            if (perm[a] > perm[b]) inversions += 1;
+        }
+    }
+    return inversions % 2 == 0;
+}
+
+/// Interior triangles of K across which the triangulation is clearly not
+/// regular for `weights`: the apex of one tetrahedron lies inside the
+/// orthosphere of the other by more than its error bound and a margin.
+///
+/// The measure is exact only for the dual complex of the regular
+/// triangulation of the same weights. A triangulation of perturbed weights
+/// (`regular.Options.perturbation`) differs from it where the perturbation
+/// decides a near tie; that is harmless for well separated balls but not
+/// for two balls a distance `d` apart, whose radical plane the
+/// perturbation moves by `perturbation / (2 d)`. The margin,
+/// `1e-5 l^2` with `l` the shortest edge among the five points, lets the
+/// first pass and catches the second.
+fn irregularities(allocator: Allocator, points: []const Vec3, weights: []const f64, simplices: []const persistence.Simplex) Error!u32 {
+    const none = persistence.no_vertex;
+    const Cofaces = struct { apex: [2]u32 = .{ none, none }, count: u32 = 0 };
+    var map: std.AutoHashMapUnmanaged([3]u32, Cofaces) = .empty;
+    defer map.deinit(allocator);
+    for (simplices) |s| {
+        if (s.dim != 2 or !(s.value <= 0.0)) continue;
+        try map.put(allocator, s.vertices[0..3].*, .{});
+    }
+    if (map.count() == 0) return 0;
+    for (simplices) |s| {
+        if (s.dim != 3) continue;
+        const v = s.vertices;
+        if (!inRange(&v, points.len)) return error.InvalidInput;
+        for (0..4) |skip| {
+            var key: [3]u32 = undefined;
+            var m: usize = 0;
+            for (0..4) |c| {
+                if (c == skip) continue;
+                key[m] = v[c];
+                m += 1;
+            }
+            const entry = map.getPtr(key) orelse continue;
+            if (entry.count < 2) entry.apex[entry.count] = v[skip];
+            entry.count += 1;
+        }
+    }
+    var bad: u32 = 0;
+    var it = map.iterator();
+    while (it.next()) |e| {
+        const c = e.value_ptr.*;
+        if (c.count != 2) continue;
+        const f = e.key_ptr.*;
+        const ids = [5]u32{ f[0], f[1], f[2], c.apex[0], c.apex[1] };
+        const p: [4]Vec3 = .{ points[ids[0]], points[ids[1]], points[ids[2]], points[ids[3]] };
+        const w: [4]f64 = .{ weights[ids[0]], weights[ids[1]], weights[ids[2]], weights[ids[3]] };
+        const sphere = ortho.orthoSphere(&p, &w) orelse {
+            bad += 1;
+            continue;
+        };
+        const q = points[ids[4]];
+        const wq = weights[ids[4]];
+        const ex = sphere.excess(q, wq);
+        if (ex >= 0.0) continue;
+        var l2 = std.math.inf(f64);
+        for (0..5) |a| {
+            for (a + 1..5) |b| l2 = @min(l2, dot2(sub(points[ids[a]], points[ids[b]])));
+        }
+        if (-ex > sphere.excessErr(q, wq) + 1e-5 * l2) bad += 1;
+    }
+    return bad;
 }
 
 fn inRange(vertices: []const u32, n: usize) bool {
@@ -196,11 +347,59 @@ fn inRange(vertices: []const u32, n: usize) bool {
 /// The result is exact up to rounding when `simplices` is the alpha
 /// filtration of the same weighted points. Degenerate simplices of the
 /// complex (coincident centers) are skipped.
+///
+/// `simplices` is assumed to come from `regular.triangulate` with the default
+/// options. Check `Measure.uncertain` (and `alpha.Filtration.uncertain`): a
+/// nonzero count means the value may be wrong. `unionOfBallsOf` runs the
+/// whole pipeline and turns that into an error.
 pub fn unionOfBalls(
     allocator: Allocator,
     points: []const [3]f64,
     weights: []const f64,
     simplices: []const persistence.Simplex,
+) Error!Measure {
+    return unionOfBallsWith(allocator, points, weights, simplices, (regular.Options{}).perturbation);
+}
+
+/// Largest shift of a radical plane by the triangulation's weight
+/// perturbation, relative to the smaller radius, that is not reported.
+/// Measured on nearly coincident balls, a complex built from the perturbed
+/// weights gives a relative volume error below about 0.02 times this shift
+/// (none above 1e-9 below a shift of 0.2), so the bound is about 2e-6.
+/// Pocket alpha spheres from AFDB structures reach 1e-4 in about one
+/// pocket in 80.
+const perturbation_tolerance: f64 = 1e-4;
+
+/// Number of edges of the triangulation whose ends are so close that the
+/// triangulation's weight perturbation (absolute, up to `perturbation` per
+/// point) moves their radical plane by more than `perturbation_tolerance`
+/// times the smaller radius. The triangulation then belongs to visibly
+/// different balls than the ones measured: two balls at distance d whose
+/// weights differ by dw have their radical plane moved by dw / (2 d).
+fn tooClose(points: []const Vec3, weights: []const f64, simplices: []const persistence.Simplex, perturbation: f64) u32 {
+    if (!(perturbation > 0.0)) return 0;
+    var close: u32 = 0;
+    for (simplices) |s| {
+        if (s.dim != 1) continue;
+        const i = s.vertices[0];
+        const j = s.vertices[1];
+        if (i >= points.len or j >= points.len) continue;
+        const d = @sqrt(dot2(sub(points[i], points[j])));
+        const r = @sqrt(@min(weights[i], weights[j]));
+        // Shift perturbation / d (two jitters of up to `perturbation`).
+        if (perturbation > perturbation_tolerance * @max(r, 1e-3) * d) close += 1;
+    }
+    return close;
+}
+
+/// `unionOfBalls` for a filtration whose triangulation was computed with
+/// `regular.Options.perturbation = perturbation`.
+pub fn unionOfBallsWith(
+    allocator: Allocator,
+    points: []const [3]f64,
+    weights: []const f64,
+    simplices: []const persistence.Simplex,
+    perturbation: f64,
 ) Error!Measure {
     const n = points.len;
     if (weights.len != n) return error.InvalidInput;
@@ -220,6 +419,7 @@ pub fn unionOfBalls(
     const vertex_cover = try allocator.alloc(f64, n);
     defer allocator.free(vertex_cover);
     @memset(vertex_cover, 0.0);
+    var uncertain: u32 = 0;
     var edge_cover: std.AutoHashMapUnmanaged([2]u32, f64) = .empty;
     defer edge_cover.deinit(allocator);
     var triangle_cover: std.AutoHashMapUnmanaged([3]u32, f64) = .empty;
@@ -270,7 +470,13 @@ pub fn unionOfBalls(
         }
 
         const parts = powerParts(p, w);
-        for (0..4) |a| atom_volume[v[a]] += parts[a];
+        for (0..4) |a| atom_volume[v[a]] += parts.parts[a];
+        // A tetrahedron of K has an orthosphere of power <= 0. One that is
+        // clearly positive means the filtration is not that of these balls
+        // (or was computed unreliably); either way the result is wrong.
+        if (!parts.reliable) uncertain += 1 else if (parts.sphere) |sp| {
+            if (sp.power - sp.power_err > ortho.tolerance * sp.scale) uncertain += 1;
+        }
     }
 
     for (simplices) |s| {
@@ -309,8 +515,11 @@ pub fn unionOfBalls(
                     const hk = planeDistance(points[i], weights[i], points[k], weights[k]) orelse continue;
                     const ej = sub(points[j], points[i]);
                     const ek = sub(points[k], points[i]);
-                    const cos_t = dot(ej, ek) / @sqrt(dot(ej, ej) * dot(ek, ek));
-                    const cut = doubleCap(@sqrt(weights[i]), hj, hk, cos_t);
+                    // Angle between the two directions; the cross product
+                    // uses p_k - p_j so that it stays accurate when j and k
+                    // nearly coincide.
+                    const theta = std.math.atan2(@sqrt(dot2(cross(ej, sub(points[k], points[j])))), dot(ej, ek));
+                    const cut = doubleCap(@sqrt(weights[i]), hj, hk, theta);
                     atom_area[i] += g * cut.area;
                     atom_volume[i] += g * cut.volume;
                 }
@@ -318,6 +527,9 @@ pub fn unionOfBalls(
             else => {},
         }
     }
+
+    uncertain += try irregularities(allocator, points, weights, simplices);
+    uncertain += tooClose(points, weights, simplices, perturbation);
 
     // Buried balls cancel to rounding noise of either sign.
     var area: f64 = 0.0;
@@ -329,7 +541,61 @@ pub fn unionOfBalls(
         area += a.*;
         volume += vol.*;
     }
-    return .{ .volume = volume, .area = area, .atom_area = atom_area, .atom_volume = atom_volume };
+    return .{ .volume = volume, .area = area, .atom_area = atom_area, .atom_volume = atom_volume, .uncertain = uncertain };
+}
+
+pub const BallsError = error{
+    /// The configuration could not be measured reliably (see
+    /// `alpha.Filtration.uncertain` and `Measure.uncertain`); no value is
+    /// returned rather than a possibly wrong one.
+    Unreliable,
+} || Error || regular.Error;
+
+/// Relative perturbation of the weights in `unionOfBallsOf`.
+pub const weight_perturbation: f64 = 0x1p-27;
+
+/// Volume and boundary area of the union of the balls with centers `points`
+/// and squared radii `weights`: triangulates, builds the dual complex and
+/// measures it, all with the same weights, and fails with
+/// `error.Unreliable` instead of returning a value it cannot vouch for.
+///
+/// The weights are first perturbed by a fixed relative amount of at most
+/// `weight_perturbation` (7.5e-9) per index, and the triangulation itself
+/// is unperturbed. Then the triangulation, the complex and the measure all
+/// see the same weights, and two balls that nearly coincide differ in
+/// weight by far more than the rounding of the triangulation's lift, so
+/// one of them nests in the other or their radical plane is well defined.
+/// The result is exact up to rounding for the perturbed balls, so its
+/// relative error is about 4e-9 at most (half the relative weight
+/// perturbation).
+pub fn unionOfBallsOf(allocator: Allocator, points: []const [3]f64, weights: []const f64) BallsError!Measure {
+    const n = points.len;
+    if (weights.len != n) return error.InvalidInput;
+    for (weights) |w| {
+        if (!(w >= 0.0) or !std.math.isFinite(w)) return error.InvalidInput;
+    }
+    if (n == 0) return unionOfBalls(allocator, points, weights, &.{});
+    const perturbed = try allocator.alloc(f64, n);
+    defer allocator.free(perturbed);
+    for (weights, perturbed, 0..) |w, *out, i| out.* = w * (1.0 + weight_perturbation * jitter(i));
+
+    var tri = try regular.triangulate(allocator, points, perturbed, .{ .perturbation = 0.0 });
+    defer tri.deinit(allocator);
+    var filtration = try alpha.buildCells(allocator, points, perturbed, tri.cells(), tri.dim);
+    defer filtration.deinit(allocator);
+    var m = try unionOfBallsWith(allocator, points, perturbed, filtration.simplices, 0.0);
+    errdefer m.deinit(allocator);
+    if (filtration.uncertain != 0 or m.uncertain != 0) return error.Unreliable;
+    return m;
+}
+
+/// Uniform value in [-1, 1) from an index (splitmix64).
+fn jitter(i: usize) f64 {
+    var z: u64 = @as(u64, i) +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z ^= z >> 31;
+    return @as(f64, @floatFromInt(z >> 11)) / @as(f64, 1 << 52) - 1.0;
 }
 
 // ===== Tests =====
@@ -555,22 +821,22 @@ test "capArea and capVolume" {
 test "doubleCap: closed forms" {
     const r = 1.7;
     // Two orthogonal planes through the center: a quarter ball.
-    var q = doubleCap(r, 0.0, 0.0, 0.0);
+    var q = doubleCap(r, 0.0, 0.0, 0.5 * pi);
     try testing.expectApproxEqAbs(sphereArea(r) / 4.0, q.area, 1e-12);
     try testing.expectApproxEqAbs(ballVolume(r) / 4.0, q.volume, 1e-12);
     // Planes through the center at angle t between normals: a wedge of
     // opening pi - t.
     for ([_]f64{ 0.3, 1.0, 2.0, 3.0 }) |t| {
-        q = doubleCap(r, 0.0, 0.0, @cos(t));
+        q = doubleCap(r, 0.0, 0.0, t);
         try testing.expectApproxEqAbs(sphereArea(r) * (pi - t) / (2.0 * pi), q.area, 1e-12);
         try testing.expectApproxEqAbs(ballVolume(r) * (pi - t) / (2.0 * pi), q.volume, 1e-12);
     }
     // A cap halved by an orthogonal plane through the center.
     for ([_]f64{ -1.2, -0.4, 0.5, 1.6 }) |h| {
-        q = doubleCap(r, h, 0.0, 0.0);
+        q = doubleCap(r, h, 0.0, 0.5 * pi);
         try testing.expectApproxEqAbs(0.5 * capArea(r, h), q.area, 1e-12);
         try testing.expectApproxEqAbs(0.5 * capVolume(r, h), q.volume, 1e-12);
-        q = doubleCap(r, 0.0, h, 0.0);
+        q = doubleCap(r, 0.0, h, 0.5 * pi);
         try testing.expectApproxEqAbs(0.5 * capArea(r, h), q.area, 1e-12);
         try testing.expectApproxEqAbs(0.5 * capVolume(r, h), q.volume, 1e-12);
     }
@@ -579,34 +845,34 @@ test "doubleCap: closed forms" {
 test "doubleCap: circles that do not cross, and tangency" {
     const r = 2.0;
     // Nested (parallel planes, and tilted): the smaller cap.
-    var q = doubleCap(r, 0.5, 1.5, 1.0);
+    var q = doubleCap(r, 0.5, 1.5, 0.0);
     try testing.expectApproxEqAbs(capArea(r, 1.5), q.area, 1e-12);
     try testing.expectApproxEqAbs(capVolume(r, 1.5), q.volume, 1e-12);
-    q = doubleCap(r, -1.0, 1.8, @cos(0.2));
+    q = doubleCap(r, -1.0, 1.8, 0.2);
     try testing.expectApproxEqAbs(capArea(r, 1.8), q.area, 1e-12);
     try testing.expectApproxEqAbs(capVolume(r, 1.8), q.volume, 1e-12);
     // Disjoint.
-    q = doubleCap(r, 1.5, 1.5, -1.0);
+    q = doubleCap(r, 1.5, 1.5, pi);
     try testing.expectApproxEqAbs(@as(f64, 0.0), q.area, 1e-12);
     try testing.expectApproxEqAbs(@as(f64, 0.0), q.volume, 1e-12);
-    q = doubleCap(r, 1.6, 1.7, @cos(2.5));
+    q = doubleCap(r, 1.6, 1.7, 2.5);
     try testing.expectApproxEqAbs(@as(f64, 0.0), q.area, 1e-12);
     try testing.expectApproxEqAbs(@as(f64, 0.0), q.volume, 1e-12);
     // Complementary caps that overlap in a band.
-    q = doubleCap(r, -1.0, -0.5, -1.0);
+    q = doubleCap(r, -1.0, -0.5, pi);
     try testing.expectApproxEqAbs(capArea(r, -1.0) + capArea(r, -0.5) - sphereArea(r), q.area, 1e-12);
     try testing.expectApproxEqAbs(capVolume(r, -1.0) + capVolume(r, -0.5) - ballVolume(r), q.volume, 1e-12);
     // Degenerate caps: empty, and the whole sphere.
-    q = doubleCap(r, r, 0.3, 0.4);
+    q = doubleCap(r, r, 0.3, std.math.acos(@as(f64, 0.4)));
     try testing.expectApproxEqAbs(@as(f64, 0.0), q.area, 1e-12);
-    q = doubleCap(r, 2.0 * r, 0.3, 0.9);
+    q = doubleCap(r, 2.0 * r, 0.3, std.math.acos(@as(f64, 0.9)));
     try testing.expectApproxEqAbs(@as(f64, 0.0), q.area, 1e-12);
-    q = doubleCap(r, -r, 0.3, 0.4);
+    q = doubleCap(r, -r, 0.3, std.math.acos(@as(f64, 0.4)));
     try testing.expectApproxEqAbs(capArea(r, 0.3), q.area, 1e-12);
     try testing.expectApproxEqAbs(capVolume(r, 0.3), q.volume, 1e-12);
     // Nothing is NaN on a grid that includes every boundary case.
     const hs = [_]f64{ -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0 };
-    const cs = [_]f64{ -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5 };
+    const cs = [_]f64{ -0.5, 0.0, 0.5, 1.0, 2.0, 3.0, pi, 4.0 };
     for (hs) |h1| for (hs) |h2| for (cs) |c| {
         q = doubleCap(r, h1, h2, c);
         try testing.expect(std.math.isFinite(q.area) and std.math.isFinite(q.volume));
@@ -636,7 +902,7 @@ test "doubleCap: against sampling" {
             const y: Vec3 = .{ r * (2.0 * rng.next() - 1.0), r * (2.0 * rng.next() - 1.0), r * (2.0 * rng.next() - 1.0) };
             if (dot(y, y) <= r * r and dot(y, u_a) >= h1 and dot(y, u_b) >= h2) in_ball += 1;
         }
-        const q = doubleCap(r, h1, h2, @cos(t));
+        const q = doubleCap(r, h1, h2, t);
         const area_ref = sphereArea(r) * @as(f64, @floatFromInt(on_sphere)) / @as(f64, samples);
         const volume_ref = 8.0 * r * r * r * @as(f64, @floatFromInt(in_ball)) / @as(f64, samples);
         // Fibonacci points: a few 1e-4 of the sphere. Monte Carlo in the
@@ -649,15 +915,15 @@ test "doubleCap: against sampling" {
 test "powerParts: sums to the volume, symmetric for a regular tetrahedron" {
     const p: [4]Vec3 = .{ .{ 1, 1, 1 }, .{ 1, -1, -1 }, .{ -1, 1, -1 }, .{ -1, -1, 1 } };
     const total = @abs(regular.volume6(p[0], p[1], p[2], p[3])) / 6.0;
-    var parts = powerParts(p, .{ 1.0, 1.0, 1.0, 1.0 });
+    var parts = powerParts(p, .{ 1.0, 1.0, 1.0, 1.0 }).parts;
     for (parts) |x| try testing.expectApproxEqAbs(total / 4.0, x, 1e-12);
     // Unequal weights and an orthocenter outside the tetrahedron.
     const q: [4]Vec3 = .{ .{ 0, 0, 0 }, .{ 3, 0.1, 0 }, .{ 0.2, 2.5, 0 }, .{ 0.3, 0.2, 0.4 } };
-    parts = powerParts(q, .{ 2.0, 1.0, 3.0, 0.5 });
+    parts = powerParts(q, .{ 2.0, 1.0, 3.0, 0.5 }).parts;
     const total_q = @abs(regular.volume6(q[0], q[1], q[2], q[3])) / 6.0;
     try testing.expectApproxEqAbs(total_q, parts[0] + parts[1] + parts[2] + parts[3], 1e-12);
     // Swapping two vertices swaps their parts.
-    const swapped = powerParts(.{ q[1], q[0], q[2], q[3] }, .{ 1.0, 2.0, 3.0, 0.5 });
+    const swapped = powerParts(.{ q[1], q[0], q[2], q[3] }, .{ 1.0, 2.0, 3.0, 0.5 }).parts;
     try testing.expectApproxEqAbs(parts[0], swapped[1], 1e-12);
     try testing.expectApproxEqAbs(parts[1], swapped[0], 1e-12);
     try testing.expectApproxEqAbs(parts[2], swapped[2], 1e-12);
@@ -911,4 +1177,517 @@ test "invalid input" {
     var m = try unionOfBalls(allocator, &.{}, &.{}, &.{});
     defer m.deinit(allocator);
     try testing.expectEqual(@as(f64, 0.0), m.area);
+}
+
+// ===== Reference to near machine precision =====
+
+/// Exposed areas and volume of a union of balls without any triangulation,
+/// accurate to about 1e-12 relative. For each sphere the exposed part is
+/// integrated over the height `z` of its latitude circles. On one circle
+/// the parts inside other balls are exact arcs, so the exposed angle and
+/// its first moments are closed forms; between breakpoints (the
+/// z-extremes of the circles cut by other spheres and the z of triple
+/// points) they are analytic in `z`, so tanh-sinh quadrature converges
+/// exponentially despite the square-root behaviour at the breakpoints.
+/// The volume follows from the divergence theorem,
+/// `V = 1/3 sum_i (r_i A_i + (c_i - o) . N_i)` with `N_i` the vector area
+/// of the exposed part of sphere `i`.
+const Reference = struct {
+    volume: f64,
+    area: f64,
+    atom_area: []f64,
+
+    fn deinit(self: *Reference, allocator: Allocator) void {
+        allocator.free(self.atom_area);
+    }
+};
+
+/// Plane cutting sphere `i` where ball `j` covers it: a point `x` of the
+/// sphere is inside ball `j` iff `n . (x - c_i) > h`.
+const CutPlane = struct { n: Vec3, h: f64 };
+
+/// Exposed angle and the integrals of cos and sin over the exposed arcs of
+/// the circle at height `z` (relative to the center) on a sphere of radius
+/// `r` cut by `planes`.
+fn exposedArcs(r: f64, planes: []const CutPlane, arcs: [][2]f64, z: f64) [3]f64 {
+    const rho2 = r * r - z * z;
+    if (rho2 <= 0.0) return @splat(0.0);
+    const rho = @sqrt(rho2);
+    var m: usize = 0;
+    for (planes) |pl| {
+        // Covered where rho nxy cos(phi - phi0) > h - z nz.
+        const nxy = @sqrt(pl.n[0] * pl.n[0] + pl.n[1] * pl.n[1]);
+        const rhs = pl.h - z * pl.n[2];
+        const den = rho * nxy;
+        if (!(den > 0.0)) {
+            if (rhs < 0.0) return @splat(0.0);
+            continue;
+        }
+        const c = rhs / den;
+        if (c >= 1.0) continue;
+        if (c <= -1.0) return @splat(0.0);
+        const half = std.math.acos(c);
+        var a0 = std.math.atan2(pl.n[1], pl.n[0]) - half;
+        if (a0 < 0.0) a0 += 2.0 * pi;
+        const a1 = a0 + 2.0 * half;
+        if (a1 > 2.0 * pi) {
+            arcs[m] = .{ a0, 2.0 * pi };
+            arcs[m + 1] = .{ 0.0, a1 - 2.0 * pi };
+            m += 2;
+        } else {
+            arcs[m] = .{ a0, a1 };
+            m += 1;
+        }
+    }
+    std.mem.sort([2]f64, arcs[0..m], {}, spanLess);
+    var out: [3]f64 = @splat(0.0);
+    var pos: f64 = 0.0;
+    for (arcs[0..m]) |t| {
+        if (t[0] > pos) addExposed(&out, pos, t[0]);
+        pos = @max(pos, t[1]);
+    }
+    if (pos < 2.0 * pi) addExposed(&out, pos, 2.0 * pi);
+    return out;
+}
+
+fn addExposed(out: *[3]f64, a: f64, b: f64) void {
+    out[0] += b - a;
+    out[1] += @sin(b) - @sin(a);
+    out[2] += @cos(a) - @cos(b);
+}
+
+/// Integral over `z` in [a, b] of the exposed area density `r * angle` and
+/// the vector-area density `(rho cos, rho sin, z * angle)` of a sphere, by
+/// tanh-sinh quadrature refined until successive levels agree.
+fn exposedPiece(r: f64, planes: []const CutPlane, arcs: [][2]f64, a: f64, b: f64) [4]f64 {
+    const half = 0.5 * (b - a);
+    var prev: [4]f64 = @splat(0.0);
+    var cur: [4]f64 = @splat(0.0);
+    var level: u6 = 0;
+    while (level <= 10) : (level += 1) {
+        const h = 1.0 / @as(f64, @floatFromInt(@as(u64, 1) << level));
+        var sum: [4]f64 = @splat(0.0);
+        var k: usize = 0;
+        while (@as(f64, @floatFromInt(k)) * h <= 3.5) : (k += 1) {
+            const t = @as(f64, @floatFromInt(k)) * h;
+            const u = 0.5 * pi * std.math.sinh(t);
+            const weight = 0.5 * pi * std.math.cosh(t) / (std.math.cosh(u) * std.math.cosh(u));
+            // Distance from the end, 1 - tanh(u), without cancellation.
+            const gap = half * 2.0 / (1.0 + @exp(2.0 * u));
+            for ([_]f64{ b - gap, a + gap }, 0..) |z, side| {
+                if (k == 0 and side == 1) break;
+                if (!(z > a and z < b)) continue;
+                const e = exposedArcs(r, planes, arcs, z);
+                const rho = @sqrt(@max(0.0, r * r - z * z));
+                sum[0] += weight * r * e[0];
+                sum[1] += weight * rho * e[1];
+                sum[2] += weight * rho * e[2];
+                sum[3] += weight * z * e[0];
+            }
+        }
+        for (&cur, sum) |*c, x| c.* = x * h * half;
+        if (level >= 3) {
+            var diff: f64 = 0.0;
+            for (cur, prev) |c, x| diff = @max(diff, @abs(c - x));
+            if (diff <= 1e-14 * (@abs(cur[0]) + r * half)) break;
+        }
+        prev = cur;
+    }
+    return cur;
+}
+
+fn lessF64(_: void, a: f64, b: f64) bool {
+    return a < b;
+}
+
+fn referenceUnion(allocator: Allocator, centers: []const Vec3, radii: []const f64) !Reference {
+    const n = centers.len;
+    const atom_area = try allocator.alloc(f64, n);
+    errdefer allocator.free(atom_area);
+    const arcs = try allocator.alloc([2]f64, 2 * n + 2);
+    defer allocator.free(arcs);
+    var breaks: std.ArrayList(f64) = .empty;
+    defer breaks.deinit(allocator);
+    var planes: std.ArrayList(CutPlane) = .empty;
+    defer planes.deinit(allocator);
+
+    var o: Vec3 = @splat(0.0);
+    for (centers) |c| {
+        for (0..3) |a| o[a] += c[a] / @as(f64, @floatFromInt(n));
+    }
+    var volume: f64 = 0.0;
+    var area: f64 = 0.0;
+    for (centers, radii, 0..) |ci, r, i| {
+        breaks.clearRetainingCapacity();
+        planes.clearRetainingCapacity();
+        atom_area[i] = 0.0;
+        var buried = false;
+        for (centers, radii, 0..) |cj, rj, j| {
+            if (j == i) continue;
+            const d = sub(cj, ci);
+            const dd = @sqrt(dot(d, d));
+            if (dd >= r + rj) continue;
+            // Inside ball j; of two identical balls the first counts.
+            if (dd + r < rj or (dd + r == rj and (dd > 0.0 or j < i))) {
+                buried = true;
+                break;
+            }
+            if (dd + rj <= r) continue;
+            const h = (dd * dd + (r - rj) * (r + rj)) / (2.0 * dd);
+            const u: Vec3 = .{ d[0] / dd, d[1] / dd, d[2] / dd };
+            try planes.append(allocator, .{ .n = u, .h = h });
+            const rho = @sqrt(@max(0.0, r * r - h * h));
+            const s = @sqrt(@max(0.0, 1.0 - u[2] * u[2]));
+            try breaks.appendSlice(allocator, &.{ h * u[2] - rho * s, h * u[2] + rho * s });
+        }
+        if (buried) continue;
+        // Triple points: sphere i meets two cut planes.
+        for (planes.items, 0..) |p1, a| {
+            for (planes.items[a + 1 ..]) |p2| {
+                const c12 = dot(p1.n, p2.n);
+                const det = 1.0 - c12 * c12;
+                if (!(det > 1e-24)) continue;
+                const l1 = (p1.h - p2.h * c12) / det;
+                const l2 = (p2.h - p1.h * c12) / det;
+                const q: Vec3 = .{ l1 * p1.n[0] + l2 * p2.n[0], l1 * p1.n[1] + l2 * p2.n[1], l1 * p1.n[2] + l2 * p2.n[2] };
+                const dir = cross(p1.n, p2.n);
+                const disc = r * r - dot(q, q);
+                if (disc < 0.0) continue;
+                const t = @sqrt(disc / dot(dir, dir));
+                try breaks.appendSlice(allocator, &.{ q[2] - t * dir[2], q[2] + t * dir[2] });
+            }
+        }
+        try breaks.append(allocator, r);
+        std.mem.sort(f64, breaks.items, {}, lessF64);
+        var total: [4]f64 = @splat(0.0);
+        var lo = -r;
+        for (breaks.items) |z| {
+            const hi = std.math.clamp(z, -r, r);
+            if (!(hi > lo + 1e-15 * r)) continue;
+            const piece = exposedPiece(r, planes.items, arcs, lo, hi);
+            for (&total, piece) |*t, x| t.* += x;
+            lo = hi;
+        }
+        atom_area[i] = total[0];
+        area += total[0];
+        const co = sub(ci, o);
+        volume += (r * total[0] + co[0] * total[1] + co[1] * total[2] + co[2] * total[3]) / 3.0;
+    }
+    return .{ .volume = volume, .area = area, .atom_area = atom_area };
+}
+
+test "reference union: closed forms" {
+    const allocator = testing.allocator;
+    // Lens of two balls.
+    const r1 = 1.7;
+    const r2 = 1.2;
+    const d = 2.1;
+    var ref = try referenceUnion(allocator, &.{ .{ 0.3, -0.2, 0.1 }, .{ 0.3 + d * 0.6, -0.2 + d * 0.8, 0.1 } }, &.{ r1, r2 });
+    defer ref.deinit(allocator);
+    const h1 = (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
+    try testing.expectApproxEqRel(ballVolume(r1) + ballVolume(r2) - capVolume(r1, h1) - capVolume(r2, d - h1), ref.volume, 1e-12);
+    try testing.expectApproxEqRel(2.0 * pi * r1 * (r1 + h1), ref.atom_area[0], 1e-12);
+    // The lattice of the test above.
+    var centers: [27]Vec3 = undefined;
+    var radii: [27]f64 = undefined;
+    for (&centers, &radii, 0..) |*c, *r, i| {
+        c.* = .{ 2.0 * @as(f64, @floatFromInt(i % 3)), 2.0 * @as(f64, @floatFromInt((i / 3) % 3)), 2.0 * @as(f64, @floatFromInt(i / 9)) };
+        r.* = 1.2;
+    }
+    var lat = try referenceUnion(allocator, &centers, &radii);
+    defer lat.deinit(allocator);
+    const cap_volume = pi * 0.2 * 0.2 * (2.0 * 1.2 + 1.0) / 3.0;
+    const cap_area = 2.0 * pi * 1.2 * 0.2;
+    try testing.expectApproxEqRel(27.0 * ballVolume(1.2) - 54.0 * 2.0 * cap_volume, lat.volume, 1e-12);
+    try testing.expectApproxEqRel(27.0 * sphereArea(1.2) - 54.0 * 2.0 * cap_area, lat.area, 1e-12);
+}
+
+// ===== Near-degenerate configurations =====
+
+/// Triangulate, filter and measure exactly as a caller would (no dummy
+/// balls), and require that nothing was flagged.
+fn measurePlain(allocator: Allocator, centers: []const Vec3, radii: []const f64) !Measure {
+    const ws = try allocator.alloc(f64, centers.len);
+    defer allocator.free(ws);
+    for (radii, ws) |r, *w| w.* = r * r;
+    var tri = try regular.triangulate(allocator, centers, ws, .{});
+    defer tri.deinit(allocator);
+    var filtration = try alpha.buildCells(allocator, centers, ws, tri.cells(), tri.dim);
+    defer filtration.deinit(allocator);
+    try testing.expectEqual(@as(u32, 0), filtration.uncertain);
+    var m = try unionOfBalls(allocator, centers, ws, filtration.simplices);
+    errdefer m.deinit(allocator);
+    try testing.expectEqual(@as(u32, 0), m.uncertain);
+    return m;
+}
+
+/// The measure agrees with `referenceUnion` to `tol` (relative for the
+/// totals, of the whole sphere per ball), and per-ball volumes are in range.
+fn expectMatchesReference(allocator: Allocator, centers: []const Vec3, radii: []const f64, tol: f64) !void {
+    var m = try measurePlain(allocator, centers, radii);
+    defer m.deinit(allocator);
+    var ref = try referenceUnion(allocator, centers, radii);
+    defer ref.deinit(allocator);
+    try testing.expectApproxEqRel(ref.volume, m.volume, tol);
+    try testing.expectApproxEqRel(ref.area, m.area, tol);
+    for (m.atom_area, ref.atom_area, m.atom_volume, radii) |a, ra, v, r| {
+        try testing.expectApproxEqAbs(ra, a, tol * sphereArea(r));
+        try testing.expect(v >= -tol * ballVolume(r) and v <= (1.0 + tol) * ballVolume(r));
+    }
+}
+
+/// Through `unionOfBallsOf`: agrees with `referenceUnion` to `tol` in the
+/// totals, and per ball to 1e-6 when `per_ball`: the weight perturbation of
+/// `unionOfBallsOf` moves the radical plane of balls at distance d by about
+/// 1e-8 r^2 / d, so the split between close balls is ill-conditioned.
+/// The default pipeline on the same balls must either flag the result or
+/// agree to `flag_tol`.
+fn expectRobustMatch(allocator: Allocator, centers: []const Vec3, radii: []const f64, tol: f64, per_ball: bool, flag_tol: f64) !void {
+    const ws = try allocator.alloc(f64, centers.len);
+    defer allocator.free(ws);
+    for (radii, ws) |r, *w| w.* = r * r;
+    var ref = try referenceUnion(allocator, centers, radii);
+    defer ref.deinit(allocator);
+    var m = try unionOfBallsOf(allocator, centers, ws);
+    defer m.deinit(allocator);
+    try testing.expectApproxEqRel(ref.volume, m.volume, tol);
+    try testing.expectApproxEqRel(ref.area, m.area, tol);
+    for (m.atom_area, ref.atom_area, m.atom_volume, radii) |a, ra, v, r| {
+        if (per_ball) try testing.expectApproxEqAbs(ra, a, 1e-6 * sphereArea(r));
+        try testing.expect(v >= -tol * ballVolume(r) and v <= (1.0 + tol) * ballVolume(r));
+    }
+
+    var tri = try regular.triangulate(allocator, centers, ws, .{});
+    defer tri.deinit(allocator);
+    var filtration = try alpha.buildCells(allocator, centers, ws, tri.cells(), tri.dim);
+    defer filtration.deinit(allocator);
+    var plain = try unionOfBalls(allocator, centers, ws, filtration.simplices);
+    defer plain.deinit(allocator);
+    if (filtration.uncertain == 0 and plain.uncertain == 0) {
+        try testing.expectApproxEqRel(ref.volume, plain.volume, flag_tol);
+        try testing.expectApproxEqRel(ref.area, plain.area, flag_tol);
+    }
+}
+
+test "two nearly coincident balls: the default pipeline flags them" {
+    // The triangulation perturbs each weight by up to 1e-7; for balls 1e-8
+    // apart that moves their radical plane by several Angstrom, so the
+    // triangulation belongs to other balls than the ones measured.
+    const allocator = testing.allocator;
+    const centers = [_]Vec3{ .{ 0, 0, 0 }, .{ 1e-8, 0, 0 }, .{ 2.5, 0.3, 0 }, .{ 1.0, 2.2, 0.4 }, .{ 0.5, 0.4, 2.1 } };
+    const ws = [_]f64{ 4.0, 4.0 + 2e-9, 3.0, 3.5, 2.5 };
+    var tri = try regular.triangulate(allocator, &centers, &ws, .{});
+    defer tri.deinit(allocator);
+    var filtration = try alpha.buildCells(allocator, &centers, &ws, tri.cells(), tri.dim);
+    defer filtration.deinit(allocator);
+    var m = try unionOfBalls(allocator, &centers, &ws, filtration.simplices);
+    defer m.deinit(allocator);
+    try testing.expect(m.uncertain > 0);
+    var radii: [5]f64 = undefined;
+    for (ws, &radii) |w, *r| r.* = @sqrt(w);
+    try expectRobustMatch(allocator, &centers, &radii, 1e-8, false, 1e-6);
+}
+
+test "five nearly coplanar balls: the flat tetrahedron is not in the dual complex" {
+    // Pocket alpha spheres whose centers are Voronoi vertices of one Voronoi
+    // facet of a protein: coplanar up to rounding. The orthosphere of their
+    // flattest tetrahedron has power 9.136e25 (exact rational arithmetic);
+    // the former Gram-matrix solve gave -3.49, put it with three of its edges
+    // and four triangles in the dual complex, and lost 0.9 % of the volume.
+    const allocator = testing.allocator;
+    const a = [_]Vec3{
+        .{ -79.89980126058686, -4.529316592578626, 3.8249664058791093 },
+        .{ -79.79227773120822, -5.512998043260147, 4.92263927115941 },
+        .{ -79.86368977956376, -5.937150802077377, 5.109485854045207 },
+        .{ -80.42374842348192, -6.924339390622948, 4.5864146594831965 },
+        .{ -81.0360452793012, -6.686716947522887, 2.895173193635079 },
+    };
+    const a_w = [_]f64{ 9.070649821996291, 5.164983766520211, 4.3465919964737845, 3.7228991054662144, 7.351216503914152 };
+    const b = [_]Vec3{
+        .{ -23.52972962352062, 22.935490616925158, -57.5764533666218 },
+        .{ -22.960505855639596, 23.791459427096598, -57.56824007775328 },
+        .{ -22.99749741003625, 23.88444566363754, -57.49369149806451 },
+        .{ -23.125773773763097, 23.91175775396105, -57.3842885262262 },
+        .{ -23.58853132732864, 23.39932064727754, -57.298290811461165 },
+    };
+    const b_w = [_]f64{ 3.8032539052297722, 4.2978302329476925, 4.39588802958992, 4.420175891701467, 4.035075226071906 };
+    // Reference values (referenceUnion, agreeing to 1e-12 with each other
+    // under rotation; the error estimate of the quadrature is ~1e-12).
+    const expected = [_][2]f64{ .{ 173.685124992031, 157.540960038638 }, .{ 52.781785569672, 68.811216132588 } };
+    inline for (.{ .{ &a, &a_w }, .{ &b, &b_w } }, expected) |c, e| {
+        var radii: [5]f64 = undefined;
+        for (c[1], &radii) |w, *r| r.* = @sqrt(w);
+        var m = try measurePlain(allocator, c[0], &radii);
+        defer m.deinit(allocator);
+        try testing.expectApproxEqRel(e[0], m.volume, 1e-11);
+        try testing.expectApproxEqRel(e[1], m.area, 1e-11);
+        try expectMatchesReference(allocator, c[0], &radii, 1e-10);
+    }
+    // The flat tetrahedron's power, against exact rational arithmetic.
+    const tet = [_]Vec3{ a[0], a[1], a[2], a[4] };
+    const s = ortho.orthoSphere(&tet, &.{ a_w[0], a_w[1], a_w[2], a_w[4] }).?;
+    try testing.expect(s.reliable());
+    try testing.expectApproxEqRel(@as(f64, 9.136380161066274e25), s.power, 1e-9);
+}
+
+fn unitVector(rng: *Rng) Vec3 {
+    while (true) {
+        const v: Vec3 = .{ 2.0 * rng.next() - 1.0, 2.0 * rng.next() - 1.0, 2.0 * rng.next() - 1.0 };
+        const l = @sqrt(dot(v, v));
+        if (l > 0.1 and l <= 1.0) return .{ v[0] / l, v[1] / l, v[2] / l };
+    }
+}
+
+/// Offsets from 1e-1 down to 0, to approach each degeneracy at every scale.
+const offsets = [_]f64{ 1e-1, 1e-4, 1e-8, 1e-12, 1e-15, 0.0 };
+
+test "near-degenerate families against the reference" {
+    const allocator = testing.allocator;
+    var rng = Rng{ .state = 2024 };
+    var centers: [24]Vec3 = undefined;
+    var radii: [24]f64 = undefined;
+    // Tolerance for the default pipeline when it does not flag the result.
+    const tol = 1e-9;
+    for (offsets, 0..) |eps, it| {
+        // Nearly coincident pairs, triples and quadruples, with equal and
+        // slightly different radii, inside a cluster.
+        for (2..5) |k| {
+            for ([_]bool{ true, false }) |equal| {
+                const n = 9;
+                randomCluster(&rng, centers[0..n], radii[0..n], 5.0, 1.8, 3.0);
+                for (1..k) |a| {
+                    const u = unitVector(&rng);
+                    for (0..3) |x| centers[n - 1 + a][x] = centers[0][x] + eps * rng.next() * u[x];
+                    radii[n - 1 + a] = if (equal) radii[0] else radii[0] + eps * (2.0 * rng.next() - 1.0);
+                }
+                try expectRobustMatch(allocator, centers[0 .. n - 1 + k], radii[0 .. n - 1 + k], 1e-8, eps >= 1e-1, 1e-5);
+            }
+        }
+        // Nearly tangent, externally and internally, from either side.
+        for ([_]f64{ 1.0, -1.0 }) |sign| {
+            for ([_]bool{ true, false }) |external| {
+                const n = 8;
+                randomCluster(&rng, centers[0..n], radii[0..n], 7.0, 1.5, 2.5);
+                const u = unitVector(&rng);
+                radii[n] = 1.5 + rng.next();
+                const d = (if (external) radii[0] + radii[n] else @abs(radii[0] - radii[n])) + sign * eps;
+                for (0..3) |x| centers[n][x] = centers[0][x] + d * u[x];
+                try expectRobustMatch(allocator, centers[0 .. n + 1], radii[0 .. n + 1], 1e-8, true, tol);
+            }
+        }
+        // Nearly cospherical centers, equal radii.
+        {
+            const n = 7 + it % 6;
+            const big = 2.0 + 2.0 * rng.next();
+            const r = 1.0 + 1.5 * rng.next();
+            for (centers[0..n], radii[0..n]) |*c, *x| {
+                const u = unitVector(&rng);
+                const rr = big + eps * (2.0 * rng.next() - 1.0);
+                c.* = .{ 10.0 + rr * u[0], -3.0 + rr * u[1], 7.0 + rr * u[2] };
+                x.* = r;
+            }
+            try expectRobustMatch(allocator, centers[0..n], radii[0..n], 1e-8, true, tol);
+        }
+        // Nearly coplanar centers far from the origin (flat tetrahedra),
+        // plus a few balls off the plane.
+        {
+            const n = 8 + it % 8;
+            const o: Vec3 = .{ 160.0 * rng.next() - 80.0, 160.0 * rng.next() - 80.0, 160.0 * rng.next() - 80.0 };
+            const e1 = unitVector(&rng);
+            var e2 = unitVector(&rng);
+            const d12 = dot(e1, e2);
+            for (0..3) |x| e2[x] -= d12 * e1[x];
+            const normal = unitVector(&rng);
+            for (0..n) |k| {
+                const s = 6.0 * rng.next() - 3.0;
+                const t = 6.0 * rng.next() - 3.0;
+                const h = eps * (2.0 * rng.next() - 1.0);
+                for (0..3) |x| centers[k][x] = o[x] + s * e1[x] + t * e2[x] + h * normal[x];
+                radii[k] = 1.8 + 1.2 * rng.next();
+            }
+            for (n..n + 3) |k| {
+                for (0..3) |x| centers[k][x] = o[x] + 6.0 * rng.next() - 3.0;
+                radii[k] = 1.8 + 1.2 * rng.next();
+            }
+            try expectRobustMatch(allocator, centers[0 .. n + 3], radii[0 .. n + 3], 1e-8, true, tol);
+        }
+        // Balls nested in another, nearly internally tangent: removing them
+        // changes nothing.
+        {
+            const n = 8;
+            randomCluster(&rng, centers[0..n], radii[0..n], 6.0, 1.5, 3.0);
+            for (n..n + 2) |k| {
+                const u = unitVector(&rng);
+                radii[k] = radii[0] * (0.3 + 0.6 * rng.next());
+                const d = radii[0] - radii[k] - eps;
+                for (0..3) |x| centers[k][x] = centers[0][x] + d * u[x];
+            }
+            try expectRobustMatch(allocator, centers[0 .. n + 2], radii[0 .. n + 2], 1e-8, true, tol);
+            var ws: [24]f64 = undefined;
+            for (radii[0 .. n + 2], ws[0 .. n + 2]) |r, *w| w.* = r * r;
+            var with = try unionOfBallsOf(allocator, centers[0 .. n + 2], ws[0 .. n + 2]);
+            defer with.deinit(allocator);
+            var without = try unionOfBallsOf(allocator, centers[0..n], ws[0..n]);
+            defer without.deinit(allocator);
+            try testing.expectApproxEqRel(without.volume, with.volume, 1e-12);
+            try testing.expectApproxEqRel(without.area, with.area, 1e-12);
+        }
+    }
+}
+
+test "chains and random clusters against the reference; invariance" {
+    const allocator = testing.allocator;
+    var rng = Rng{ .state = 77 };
+    var centers: [40]Vec3 = undefined;
+    var radii: [40]f64 = undefined;
+    var moved: [40]Vec3 = undefined;
+    var perm_c: [40]Vec3 = undefined;
+    var perm_r: [40]f64 = undefined;
+    for (0..6) |it| {
+        // A chain: straight (collinear centers) or wiggling.
+        const n = 12 + 4 * it;
+        var p: Vec3 = @splat(0.0);
+        var dir = unitVector(&rng);
+        for (centers[0..n], radii[0..n]) |*c, *r| {
+            c.* = p;
+            r.* = if (it % 2 == 0) 1.5 else 1.2 + 0.8 * rng.next();
+            if (it >= 2) {
+                const u = unitVector(&rng);
+                for (0..3) |x| dir[x] += 0.3 * u[x];
+                const l = @sqrt(dot(dir, dir));
+                for (&dir) |*x| x.* /= l;
+            }
+            for (0..3) |x| p[x] += 2.0 * dir[x];
+        }
+        try expectMatchesReference(allocator, centers[0..n], radii[0..n], 1e-9);
+
+        // A random pocket-sized cluster, then the same balls moved rigidly
+        // and permuted.
+        const m = 15 + 4 * it;
+        randomCluster(&rng, centers[0..m], radii[0..m], 4.0 + @as(f64, @floatFromInt(m)) / 10.0, 1.8, 4.6);
+        try expectMatchesReference(allocator, centers[0..m], radii[0..m], 1e-9);
+        var base = try measurePlain(allocator, centers[0..m], radii[0..m]);
+        defer base.deinit(allocator);
+        const axis = unitVector(&rng);
+        const angle = 2.0 * pi * rng.next();
+        const shift: Vec3 = .{ 100.0 * rng.next() - 50.0, 100.0 * rng.next() - 50.0, 100.0 * rng.next() - 50.0 };
+        for (centers[0..m], moved[0..m]) |c, *q| {
+            const along = dot(axis, c);
+            const ac = cross(axis, c);
+            for (0..3) |x| q[x] = c[x] * @cos(angle) + ac[x] * @sin(angle) + axis[x] * along * (1.0 - @cos(angle)) + shift[x];
+        }
+        var rigid = try measurePlain(allocator, moved[0..m], radii[0..m]);
+        defer rigid.deinit(allocator);
+        try testing.expectApproxEqRel(base.volume, rigid.volume, 1e-11);
+        try testing.expectApproxEqRel(base.area, rigid.area, 1e-11);
+        for (0..m) |k| {
+            perm_c[k] = centers[(k * 7 + 3) % m];
+            perm_r[k] = radii[(k * 7 + 3) % m];
+        }
+        if (m % 7 == 0) continue; // not a permutation
+        var permuted = try measurePlain(allocator, perm_c[0..m], perm_r[0..m]);
+        defer permuted.deinit(allocator);
+        try testing.expectApproxEqRel(base.volume, permuted.volume, 1e-12);
+        try testing.expectApproxEqRel(base.area, permuted.area, 1e-12);
+    }
 }

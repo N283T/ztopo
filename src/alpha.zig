@@ -14,6 +14,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const regular = @import("regular.zig");
 const persistence = @import("persistence.zig");
+const ortho = @import("ortho.zig");
 
 pub const Vec3 = regular.Vec3;
 pub const Simplex = persistence.Simplex;
@@ -30,6 +31,14 @@ pub const Filtration = struct {
     /// All simplices in filtration order (faces before cofaces).
     simplices: []Simplex,
     counts: Counts,
+    /// Simplices whose membership in the complex at alpha = 0 (the dual
+    /// complex of the balls, which `measure.unionOfBalls` uses) is not
+    /// certain: the sign of their value could not be decided, even in f128,
+    /// beyond a near tie whose outcome does not matter. Zero for all but
+    /// pathological input (simplices flat to about 1e-24 of their size).
+    /// When nonzero, the union-of-balls measure from this filtration may be
+    /// wrong.
+    uncertain: u32 = 0,
 
     pub fn deinit(self: *Filtration, allocator: Allocator) void {
         allocator.free(self.simplices);
@@ -37,38 +46,99 @@ pub const Filtration = struct {
     }
 };
 
-const Face = struct {
-    /// Power of the smallest orthogonal sphere.
-    power: f64,
-    center: Vec3,
-    /// Smallest filtration value among cofaces seen so far.
-    min_coface: f64 = std.math.inf(f64),
-    attached: bool = false,
+/// Whether a simplex is in the complex at alpha = 0, as far as is certain.
+const Member = enum {
+    in,
+    out,
+    unknown,
 
-    fn value(self: Face) f64 {
-        // `min` also keeps the filtration monotone under rounding.
-        return if (self.attached) self.min_coface else @min(self.power, self.min_coface);
+    fn either(a: Member, b: Member) Member {
+        if (a == .in or b == .in) return .in;
+        if (a == .out and b == .out) return .out;
+        return .unknown;
     }
 };
 
-fn sphereOf(points: []const Vec3, weights: []const f64, v: []const u32) regular.OrthoSphere {
-    var pts: [4]Vec3 = undefined;
-    var ws: [4]f64 = undefined;
+/// Membership from a power with an error bound. A reliable power decides
+/// it: a wrong sign is then a near tie, where the simplex enters at alpha
+/// within rounding of 0 and the measure does not depend on the outcome.
+fn memberOf(sphere: ?ortho.Sphere) Member {
+    const sp = sphere orelse return .unknown;
+    if (sp.reliable()) return if (sp.power <= 0.0) .in else .out;
+    if (sp.power - sp.power_err > 0.0) return .out;
+    if (sp.power + sp.power_err <= 0.0) return .in;
+    return .unknown;
+}
+
+const Face = struct {
+    /// Smallest orthogonal sphere; null when it cannot be computed.
+    sphere: ?ortho.Sphere,
+    /// Smallest filtration value among cofaces seen so far.
+    min_coface: f64 = std.math.inf(f64),
+    /// Membership of the cofaces seen so far, combined: in if any is in.
+    cofaces: Member = .out,
+    attached: bool = false,
+    /// An attachment test was undecidable and may change the value.
+    undecided: bool = false,
+
+    fn power(self: Face) f64 {
+        return if (self.sphere) |sp| sp.power else std.math.inf(f64);
+    }
+
+    fn value(self: Face) f64 {
+        // `min` also keeps the filtration monotone under rounding.
+        return if (self.attached) self.min_coface else @min(self.power(), self.min_coface);
+    }
+
+    fn member(self: Face) Member {
+        if (self.cofaces == .in) return .in;
+        const own = memberOf(self.sphere);
+        if (self.undecided) {
+            // Attached or not: in if a coface is, or perhaps by itself.
+            return if (self.cofaces == .out and own == .out) .out else .unknown;
+        }
+        return if (self.attached) self.cofaces else Member.either(own, self.cofaces);
+    }
+};
+
+fn gather(points: []const Vec3, weights: []const f64, v: []const u32, pts: *[4]Vec3, ws: *[4]f64) void {
     for (v, 0..) |vi, i| {
         pts[i] = points[vi];
         ws[i] = weights[vi];
     }
-    if (regular.orthoSphere(pts[0..v.len], ws[0..v.len])) |s| return s;
-    // Affinely dependent simplex (flat sliver): it can only enter with a
-    // coface, or never as a Gabriel simplex.
-    return .{ .center = pts[0], .power = std.math.inf(f64) };
+}
+
+fn sphereOf(points: []const Vec3, weights: []const f64, v: []const u32) ?ortho.Sphere {
+    var pts: [4]Vec3 = undefined;
+    var ws: [4]f64 = undefined;
+    gather(points, weights, v, &pts, &ws);
+    return ortho.orthoSphere(pts[0..v.len], ws[0..v.len]);
 }
 
 fn FaceMap(comptime k: usize) type {
     return std.AutoArrayHashMapUnmanaged([k]u32, Face);
 }
 
+/// Whether the opposite vertex `q` of a coface conflicts with (lies inside)
+/// the smallest orthosphere of face `key`: the face is then attached. Null
+/// when the sign cannot be decided even in f128.
+fn conflicts(points: []const Vec3, weights: []const f64, key: []const u32, sphere: ortho.Sphere, q: u32) ?bool {
+    const ex = sphere.excess(points[q], weights[q]);
+    if (@abs(ex) > sphere.excessErr(points[q], weights[q])) return ex < 0.0;
+    var pts: [4]Vec3 = undefined;
+    var ws: [4]f64 = undefined;
+    gather(points, weights, key, &pts, &ws);
+    const wide = ortho.excessWide(pts[0..key.len], ws[0..key.len], points[q], weights[q]) orelse return null;
+    if (@abs(wide.value) > wide.err) return wide.value < 0.0;
+    // Exactly orthogonal is not inside.
+    if (wide.value == 0.0 and wide.err == 0.0) return false;
+    return null;
+}
+
 /// Record coface `(verts, coface_value)` on each of its facets in `map`.
+/// `coface_sphere` is the coface's own smallest orthosphere: when an
+/// attachment test is a near tie, the face's value does not depend on its
+/// outcome as long as the coface's sphere is about the face's own.
 fn pushDown(
     comptime k: usize,
     allocator: Allocator,
@@ -77,6 +147,8 @@ fn pushDown(
     weights: []const f64,
     verts: [k + 1]u32,
     coface_value: f64,
+    coface_member: Member,
+    coface_sphere: ?ortho.Sphere,
 ) Allocator.Error!void {
     for (0..k + 1) |skip| {
         var key: [k]u32 = undefined;
@@ -87,19 +159,55 @@ fn pushDown(
             j += 1;
         }
         const gop = try map.getOrPut(allocator, key);
-        if (!gop.found_existing) {
-            const s = sphereOf(points, weights, &key);
-            gop.value_ptr.* = .{ .power = s.power, .center = s.center };
-        }
+        if (!gop.found_existing) gop.value_ptr.* = .{ .sphere = sphereOf(points, weights, &key) };
         const f = gop.value_ptr;
         f.min_coface = @min(f.min_coface, coface_value);
-        if (!f.attached) {
-            const q = verts[skip];
-            const s: regular.OrthoSphere = .{ .center = f.center, .power = f.power };
-            // Not finite power means a degenerate face: treat as attached.
-            if (!std.math.isFinite(f.power) or s.excess(points[q], weights[q]) < 0.0) f.attached = true;
+        f.cofaces = switch (f.cofaces) {
+            .in => .in,
+            .out => coface_member,
+            .unknown => if (coface_member == .in) .in else .unknown,
+        };
+        if (f.attached) continue;
+        const sphere = f.sphere orelse {
+            // Cannot be computed: treat as attached, and flag it.
+            f.attached = true;
+            f.undecided = true;
+            continue;
+        };
+        if (conflicts(points, weights, &key, sphere, verts[skip])) |c| {
+            if (c) f.attached = true;
+        } else {
+            f.attached = true;
+            // Undecidable. A near tie of the exact test means the coface's
+            // sphere nearly is the face's, and then either outcome gives
+            // about the same value.
+            const cs = coface_sphere orelse {
+                f.undecided = true;
+                continue;
+            };
+            const gap = @abs(cs.power - sphere.power);
+            const slack = cs.power_err + sphere.power_err + ortho.tolerance * (sphere.scale + @abs(sphere.power));
+            if (gap > slack) f.undecided = true;
         }
     }
+}
+
+/// A lower bound on the power of a simplex's orthosphere: it is orthogonal
+/// to the vertices of each facet, so its power is at least the facet's.
+fn facetLowerBound(comptime k: usize, points: []const Vec3, weights: []const f64, verts: [k + 1]u32) f64 {
+    var lower = -std.math.inf(f64);
+    for (0..k + 1) |skip| {
+        var key: [k]u32 = undefined;
+        var j: usize = 0;
+        for (0..k + 1) |i| {
+            if (i == skip) continue;
+            key[j] = verts[i];
+            j += 1;
+        }
+        const sp = sphereOf(points, weights, &key) orelse continue;
+        lower = @max(lower, sp.power - sp.power_err);
+    }
+    return lower;
 }
 
 /// Build the alpha filtration of the triangulation given by `tets`.
@@ -116,8 +224,7 @@ pub fn build(
 /// it enters at the power of its own smallest orthogonal sphere.
 fn seed(comptime k: usize, allocator: Allocator, map: *FaceMap(k), points: []const Vec3, weights: []const f64, cell: [4]u32) Allocator.Error!void {
     const key: [k]u32 = cell[0..k].*;
-    const s = sphereOf(points, weights, &key);
-    try map.put(allocator, key, .{ .power = s.power, .center = s.center });
+    try map.put(allocator, key, .{ .sphere = sphereOf(points, weights, &key) });
 }
 
 /// Build the alpha filtration from the top simplices `cells` of a
@@ -142,11 +249,25 @@ pub fn buildCells(
 
     var out: std.ArrayList(Simplex) = .empty;
     errdefer out.deinit(allocator);
+    var uncertain: u32 = 0;
 
     for (tets) |t| {
         const s = sphereOf(points, weights, &t);
-        try out.append(allocator, .{ .dim = 3, .vertices = t, .value = s.power });
-        try pushDown(3, allocator, &tris, points, weights, t, s.power);
+        // A tetrahedron of a triangulation is never flat, so null means
+        // flat beyond f128 resolution; its power is then unknown, but no
+        // smaller than that of any of its faces.
+        var v = if (s) |sp| sp.power else std.math.inf(f64);
+        var m = memberOf(s);
+        if (m == .unknown) {
+            const lower = facetLowerBound(3, points, weights, t);
+            if (lower > 0.0) {
+                m = .out;
+                v = @max(v, lower);
+            }
+        }
+        if (m == .unknown) uncertain += 1;
+        try out.append(allocator, .{ .dim = 3, .vertices = t, .value = v });
+        try pushDown(3, allocator, &tris, points, weights, t, v, m, s);
     }
     for (cells) |c| switch (dim) {
         2 => try seed(3, allocator, &tris, points, weights, c),
@@ -156,15 +277,20 @@ pub fn buildCells(
     };
     for (tris.keys(), tris.values()) |k, f| {
         const v = f.value();
+        const m = f.member();
+        if (m == .unknown) uncertain += 1;
         try out.append(allocator, .{ .dim = 2, .vertices = .{ k[0], k[1], k[2], no_vertex }, .value = v });
-        try pushDown(2, allocator, &edges, points, weights, k, v);
+        try pushDown(2, allocator, &edges, points, weights, k, v, m, f.sphere);
     }
     for (edges.keys(), edges.values()) |k, f| {
         const v = f.value();
+        const m = f.member();
+        if (m == .unknown) uncertain += 1;
         try out.append(allocator, .{ .dim = 1, .vertices = .{ k[0], k[1], no_vertex, no_vertex }, .value = v });
-        try pushDown(1, allocator, &verts, points, weights, k, v);
+        try pushDown(1, allocator, &verts, points, weights, k, v, m, f.sphere);
     }
     for (verts.keys(), verts.values()) |k, f| {
+        if (f.member() == .unknown) uncertain += 1;
         try out.append(allocator, .{ .dim = 0, .vertices = .{ k[0], no_vertex, no_vertex, no_vertex }, .value = f.value() });
     }
 
@@ -176,7 +302,7 @@ pub fn buildCells(
     };
     const simplices = try out.toOwnedSlice(allocator);
     persistence.sortFiltration(simplices);
-    return .{ .simplices = simplices, .counts = counts };
+    return .{ .simplices = simplices, .counts = counts, .uncertain = uncertain };
 }
 
 // ===== Tests =====
@@ -232,4 +358,8 @@ test "alpha: weighted vertices are born at minus weight" {
     try testing.expectApproxEqAbs(@as(f64, -4.0), findValue(f, 0, &.{1}).?, 1e-12);
     // Balls of radius 1 and 2 at distance 3 touch exactly at alpha = 0.
     try testing.expectApproxEqAbs(@as(f64, 0.0), findValue(f, 1, &.{ 0, 1 }).?, 1e-12);
+}
+
+test {
+    _ = @import("ortho.zig");
 }

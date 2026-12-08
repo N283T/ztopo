@@ -193,6 +193,20 @@ carrying their own triangulation.
 - **Attachment tests are floating point.** A simplex whose opposite vertex
   lies within rounding of its orthosphere may be classified either way; the
   value then differs only by rounding, but the birth/death simplex can.
+  Orthospheres (`ortho.zig`) carry a running error bound and are recomputed
+  in f128 when it is too large, so nearly flat tetrahedra (coplanar Voronoi
+  vertices, as in pocket alpha spheres) get their huge power instead of
+  rounding noise. Membership at alpha = 0 is three-valued; a simplex whose
+  membership cannot be decided is counted in `Filtration.uncertain`.
+- **Union of balls is only as exact as its complex.** The triangulation
+  perturbs weights by up to 1e-7 A^2 while the complex and measure use the
+  given ones; for balls closer than about 1e-3 A^2 / r this moves radical
+  planes enough to matter and the measure is flagged (`Measure.uncertain`), as is a
+  dual complex that is not regular for the measured weights.
+  `measure.unionOfBallsOf` runs the pipeline on weights perturbed by a
+  relative 7.5e-9 with an unperturbed triangulation, so everything sees the
+  same balls (relative error about 4e-9), and returns `error.Unreliable`
+  instead of a flagged value.
 - **Scaling.** The triangulation runs at about 650k atoms/s on one core
   (ReleaseFast, Apple M4; `zig build bench-triangulate`): 25 ms for 17k
   atoms, 0.36 s for 238k, 0.5 s for 300k random balls, with a peak of
