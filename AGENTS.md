@@ -6,4 +6,6 @@
 - `zpocket` (sibling repo) has a 4D Quickhull Delaunay and geometric
   predicates worth consulting.
 - Before committing: `zig fmt --check build.zig build.zig.zon src/*.zig` and
-  `zig build test`.
+  `zig build test`. When changing `measure.zig`, `alpha.zig`, `ortho.zig` or
+  the triangulation, also `zig build test-measure` (full union-of-balls
+  property tests, a few minutes in Debug).

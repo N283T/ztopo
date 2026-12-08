@@ -193,20 +193,37 @@ carrying their own triangulation.
 - **Attachment tests are floating point.** A simplex whose opposite vertex
   lies within rounding of its orthosphere may be classified either way; the
   value then differs only by rounding, but the birth/death simplex can.
-  Orthospheres (`ortho.zig`) carry a running error bound and are recomputed
-  in f128 when it is too large, so nearly flat tetrahedra (coplanar Voronoi
-  vertices, as in pocket alpha spheres) get their huge power instead of
-  rounding noise. Membership at alpha = 0 is three-valued; a simplex whose
-  membership cannot be decided is counted in `Filtration.uncertain`.
+  Orthospheres (`ortho.zig`) come with an error bound: a quick f64 solve
+  with an a-priori bound, then one with a running bound, then double-double
+  (about 106 bits, plain f64 arithmetic; no soft-float f128) when the bound
+  is too large. Nearly flat tetrahedra (coplanar Voronoi vertices, as in
+  pocket alpha spheres) thus get their huge power instead of rounding noise;
+  on pocket inputs about 0.3% of orthospheres need the second pass and
+  0.05% double-double. Membership at alpha = 0 is three-valued; a simplex
+  whose membership cannot be decided is counted in `Filtration.uncertain`.
+  `regular.orthoSphere` and `regular.verify` use the same solve, and
+  `verify` recomputes an opposite vertex's excess in double-double when the
+  f64 bound is not well below the tolerance.
 - **Union of balls is only as exact as its complex.** The triangulation
-  perturbs weights by up to 1e-7 A^2 while the complex and measure use the
-  given ones; for balls closer than about 1e-3 A^2 / r this moves radical
-  planes enough to matter and the measure is flagged (`Measure.uncertain`), as is a
-  dual complex that is not regular for the measured weights.
+  perturbs weights by up to 1e-7 A^2 (and rounds its lift) while the
+  complex and measure use the given weights; for balls closer than about
+  1e-3 A^2 / r whose radical plane cuts one of them this moves the plane
+  enough to matter, and the measure is flagged (`Measure.uncertain`), as is
+  a dual complex that is not regular for the measured weights.
   `measure.unionOfBallsOf` runs the pipeline on weights perturbed by a
-  relative 7.5e-9 with an unperturbed triangulation, so everything sees the
-  same balls (relative error about 4e-9), and returns `error.Unreliable`
-  instead of a flagged value.
+  relative 2^-27 (7.5e-9) with an unperturbed triangulation, so everything
+  sees the same balls, and returns `error.Unreliable` instead of a flagged
+  value. Radii then move by at most 3.7e-9 relative, so a ball's volume by
+  1.1e-8 and its area by 7.5e-9; a union's volume obeys the same bound when
+  every center lies in its own power cell, and its area can be more
+  sensitive where spheres nearly touch (largest seen in tests: 5.4e-9 for
+  volume, 6.7e-9 for area).
+- **Verify on flat tetrahedra.** For the alpha spheres of a whole ribosome
+  (4v6x, 254k spheres), `verify` reports 4 irregular faces (worst excess
+  -5.4 A^2); the former Gram solve reported 1 (-0.054) and missed the
+  others. They are real for the given weights (certified to 1e-13) and
+  vanish for the perturbed weights the triangulation used: a tetrahedron
+  flat to 1e-7 turns the 1e-7 A^2 perturbation into an O(1) excess.
 - **Scaling.** The triangulation runs at about 650k atoms/s on one core
   (ReleaseFast, Apple M4; `zig build bench-triangulate`): 25 ms for 17k
   atoms, 0.36 s for 238k, 0.5 s for 300k random balls, with a peak of

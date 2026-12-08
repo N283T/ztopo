@@ -6,9 +6,17 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // `heavy` selects the full near-degenerate measure families in tests
+    // (`zig build test-measure`); `zig build test` runs a thin slice.
+    const test_options = b.addOptions();
+    test_options.addOption(bool, "heavy", false);
+    const heavy_options = b.addOptions();
+    heavy_options.addOption(bool, "heavy", true);
+
     const mod = b.addModule("ztopo", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .imports = &.{.{ .name = "test_options", .module = test_options.createModule() }},
     });
 
     // Only the CLI reads trajectories. `io_only` exposes just ztraj's
@@ -84,4 +92,18 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
+
+    // The full near-degenerate families of the union-of-balls measure
+    // against its quadrature reference (minutes in Debug).
+    const heavy_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "test_options", .module = heavy_options.createModule() }},
+        }),
+        .filters = &.{"against the reference"},
+    });
+    const measure_step = b.step("test-measure", "Run the full union-of-balls property tests");
+    measure_step.dependOn(&b.addRunArtifact(heavy_tests).step);
 }

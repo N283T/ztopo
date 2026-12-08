@@ -123,14 +123,17 @@ const AreaVolume = struct { area: f64, volume: f64 };
 ///
 /// When the two circles do not cross (nested, disjoint or complementary
 /// caps) the clamped expressions reduce to the correct limits.
-fn doubleCap(r: f64, h1_in: f64, h2_in: f64, theta_in: f64) AreaVolume {
+fn doubleCap(r: f64, h1: f64, h2: f64, theta_in: f64) AreaVolume {
+    const theta = std.math.clamp(theta_in, 0.0, pi);
+    const half = @sin(0.5 * theta);
+    return doubleCapSc(r, h1, h2, @sin(theta), @cos(theta), 2.0 * half * half);
+}
+
+/// `doubleCap` from the sine, cosine and `1 - cos` of the angle, so that
+/// the caller can form them from vectors without trigonometry.
+fn doubleCapSc(r: f64, h1_in: f64, h2_in: f64, s: f64, c: f64, one_minus_c: f64) AreaVolume {
     const h1 = std.math.clamp(h1_in, -r, r);
     const h2 = std.math.clamp(h2_in, -r, r);
-    const theta = std.math.clamp(theta_in, 0.0, pi);
-    const c = @cos(theta);
-    const s = @sin(theta);
-    const half = @sin(0.5 * theta);
-    const one_minus_c = 2.0 * half * half;
     const rho1 = r * r - h1 * h1;
     const rho2 = r * r - h2 * h2;
 
@@ -146,10 +149,16 @@ fn doubleCap(r: f64, h1_in: f64, h2_in: f64, theta_in: f64) AreaVolume {
     const beta = pi - std.math.atan2(r * chord, r * r * c - h1 * h2);
 
     const area = @max(0.0, 2.0 * r * r * beta - r * (h1 * psi1 + h2 * psi2));
-    const seg1 = 0.5 * rho1 * (psi1 - @sin(psi1));
-    const seg2 = 0.5 * rho2 * (psi2 - @sin(psi2));
+    const seg1 = 0.5 * rho1 * (psi1 - sinDouble(chord, -dh + h1 * one_minus_c));
+    const seg2 = 0.5 * rho2 * (psi2 - sinDouble(chord, dh + h2 * one_minus_c));
     const volume = @max(0.0, (r * area - h1 * seg1 - h2 * seg2) / 3.0);
     return .{ .area = area, .volume = volume };
+}
+
+/// `sin(2 atan2(y, x))` without trigonometry.
+fn sinDouble(y: f64, x: f64) f64 {
+    const n = x * x + y * y;
+    return if (n > 0.0) 2.0 * x * y / n else 0.0;
 }
 
 // ===== Geometry of the complex =====
@@ -284,9 +293,14 @@ fn irregularities(allocator: Allocator, points: []const Vec3, weights: []const f
     const Cofaces = struct { apex: [2]u32 = .{ none, none }, count: u32 = 0 };
     var map: std.AutoHashMapUnmanaged([3]u32, Cofaces) = .empty;
     defer map.deinit(allocator);
+    var count: u32 = 0;
+    for (simplices) |s| {
+        if (s.dim == 2 and s.value <= 0.0) count += 1;
+    }
+    try map.ensureTotalCapacity(allocator, count);
     for (simplices) |s| {
         if (s.dim != 2 or !(s.value <= 0.0)) continue;
-        try map.put(allocator, s.vertices[0..3].*, .{});
+        map.putAssumeCapacity(s.vertices[0..3].*, .{});
     }
     if (map.count() == 0) return 0;
     for (simplices) |s| {
@@ -370,14 +384,31 @@ pub fn unionOfBalls(
 /// pocket in 80.
 const perturbation_tolerance: f64 = 1e-4;
 
-/// Number of edges of the triangulation whose ends are so close that the
-/// triangulation's weight perturbation (absolute, up to `perturbation` per
-/// point) moves their radical plane by more than `perturbation_tolerance`
-/// times the smaller radius. The triangulation then belongs to visibly
-/// different balls than the ones measured: two balls at distance d whose
-/// weights differ by dw have their radical plane moved by dw / (2 d).
+/// Bound on the rounding of the lifted coordinate `|p - c|^2 - w` in
+/// `regular.triangulate` (c the centroid), which acts like a weight
+/// perturbation of that size.
+fn liftRounding(points: []const Vec3, weights: []const f64) f64 {
+    if (points.len == 0) return 0.0;
+    var c: Vec3 = .{ 0, 0, 0 };
+    for (points) |p| {
+        for (0..3) |a| c[a] += p[a];
+    }
+    for (0..3) |a| c[a] /= @floatFromInt(points.len);
+    var m: f64 = 0.0;
+    for (points, weights) |p, w| m = @max(m, dot2(sub(p, c)) + @abs(w));
+    return 8.0 * std.math.floatEps(f64) * m;
+}
+
+/// Number of edges of the triangulation whose ends are so close that a
+/// weight perturbation of up to `perturbation` per point (that of the
+/// triangulation, plus the rounding of its lift) moves their radical plane
+/// by more than `perturbation_tolerance` times the smaller radius, where
+/// that plane cuts one of the two balls (or nearly). The triangulation then
+/// belongs to visibly different balls than the ones measured: two balls at
+/// distance d whose weights differ by dw have their radical plane moved by
+/// dw / (2 d). A plane well outside both balls (one nested in the other)
+/// can move without changing anything.
 fn tooClose(points: []const Vec3, weights: []const f64, simplices: []const persistence.Simplex, perturbation: f64) u32 {
-    if (!(perturbation > 0.0)) return 0;
     var close: u32 = 0;
     for (simplices) |s| {
         if (s.dim != 1) continue;
@@ -385,9 +416,15 @@ fn tooClose(points: []const Vec3, weights: []const f64, simplices: []const persi
         const j = s.vertices[1];
         if (i >= points.len or j >= points.len) continue;
         const d = @sqrt(dot2(sub(points[i], points[j])));
-        const r = @sqrt(@min(weights[i], weights[j]));
-        // Shift perturbation / d (two jitters of up to `perturbation`).
-        if (perturbation > perturbation_tolerance * @max(r, 1e-3) * d) close += 1;
+        const ri = @sqrt(weights[i]);
+        const rj = @sqrt(weights[j]);
+        // Two jitters of up to `perturbation` move the plane by this much.
+        const shift = perturbation / d;
+        if (!(shift > perturbation_tolerance * @max(@min(ri, rj), 1e-3))) continue;
+        // Signed distance of the plane from i towards j, and from j.
+        const hi = (d * d + weights[i] - weights[j]) / (2.0 * d);
+        const hj = d - hi;
+        if (!std.math.isFinite(hi) or @abs(hi) < ri + shift or @abs(hj) < rj + shift) close += 1;
     }
     return close;
 }
@@ -518,8 +555,13 @@ pub fn unionOfBallsWith(
                     // Angle between the two directions; the cross product
                     // uses p_k - p_j so that it stays accurate when j and k
                     // nearly coincide.
-                    const theta = std.math.atan2(@sqrt(dot2(cross(ej, sub(points[k], points[j])))), dot(ej, ek));
-                    const cut = doubleCap(@sqrt(weights[i]), hj, hk, theta);
+                    const lj = @sqrt(dot2(ej));
+                    const lk = @sqrt(dot2(ek));
+                    const sin_t = @sqrt(dot2(cross(ej, sub(points[k], points[j])))) / (lj * lk);
+                    const cos_t = dot(ej, ek) / (lj * lk);
+                    // 1 - cos as sin^2 / (1 + cos) where that does not cancel.
+                    const omc = if (cos_t > 0.0) sin_t * sin_t / (1.0 + cos_t) else 1.0 - cos_t;
+                    const cut = doubleCapSc(@sqrt(weights[i]), hj, hk, sin_t, cos_t, omc);
                     atom_area[i] += g * cut.area;
                     atom_volume[i] += g * cut.volume;
                 }
@@ -528,8 +570,11 @@ pub fn unionOfBallsWith(
         }
     }
 
-    uncertain += try irregularities(allocator, points, weights, simplices);
-    uncertain += tooClose(points, weights, simplices, perturbation);
+    // Irregular faces come from a triangulation of other weights; with an
+    // unperturbed triangulation only the rounding of its lift remains, and
+    // `tooClose` accounts for that.
+    if (perturbation > 0.0) uncertain += try irregularities(allocator, points, weights, simplices);
+    uncertain += tooClose(points, weights, simplices, perturbation + liftRounding(points, weights));
 
     // Buried balls cancel to rounding noise of either sign.
     var area: f64 = 0.0;
@@ -565,9 +610,15 @@ pub const weight_perturbation: f64 = 0x1p-27;
 /// see the same weights, and two balls that nearly coincide differ in
 /// weight by far more than the rounding of the triangulation's lift, so
 /// one of them nests in the other or their radical plane is well defined.
-/// The result is exact up to rounding for the perturbed balls, so its
-/// relative error is about 4e-9 at most (half the relative weight
-/// perturbation).
+/// The result is exact up to rounding for the perturbed balls. Weights are
+/// squared radii, so each radius moves by at most half of
+/// `weight_perturbation` (3.7e-9) relative; one ball's volume then moves
+/// by up to 1.5 times `weight_perturbation` (1.1e-8) and its area by up to
+/// `weight_perturbation` (7.5e-9). A union's volume moves by its exposed
+/// area times the radius changes, the same 1.1e-8 bound whenever every
+/// center lies in its own power cell; its area can be more sensitive where
+/// two spheres nearly touch. Over the property tests the largest relative
+/// errors were 5.4e-9 (volume) and 6.7e-9 (area).
 pub fn unionOfBallsOf(allocator: Allocator, points: []const [3]f64, weights: []const f64) BallsError!Measure {
     const n = points.len;
     if (weights.len != n) return error.InvalidInput;
@@ -1538,8 +1589,12 @@ fn unitVector(rng: *Rng) Vec3 {
     }
 }
 
+/// `zig build test-measure` runs the families below in full; `zig build
+/// test` runs a thin slice of each (they are slow in Debug).
+const heavy_tests = @import("test_options").heavy;
+
 /// Offsets from 1e-1 down to 0, to approach each degeneracy at every scale.
-const offsets = [_]f64{ 1e-1, 1e-4, 1e-8, 1e-12, 1e-15, 0.0 };
+const offsets = if (heavy_tests) [_]f64{ 1e-1, 1e-4, 1e-8, 1e-12, 1e-15, 0.0 } else [_]f64{ 1e-1, 1e-12 };
 
 test "near-degenerate families against the reference" {
     const allocator = testing.allocator;
@@ -1643,7 +1698,7 @@ test "chains and random clusters against the reference; invariance" {
     var moved: [40]Vec3 = undefined;
     var perm_c: [40]Vec3 = undefined;
     var perm_r: [40]f64 = undefined;
-    for (0..6) |it| {
+    for (0..if (heavy_tests) 6 else 2) |it| {
         // A chain: straight (collinear centers) or wiggling.
         const n = 12 + 4 * it;
         var p: Vec3 = @splat(0.0);

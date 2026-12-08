@@ -84,6 +84,13 @@
   canonical order of the tetrahedra).
 - `zig build bench-triangulate`: timings of the triangulation alone on
   structure files or random balls.
+- `measure.unionOfBallsOf`: triangulates, filters and measures with one
+  set of weights and returns `error.Unreliable` rather than a value it
+  cannot vouch for; `Measure.uncertain` and `Filtration.uncertain` count
+  what the lower-level calls could not decide.
+- `zig build test-measure`: the full near-degenerate union-of-balls
+  property tests against a quadrature reference (`zig build test` runs a
+  thin slice).
 
 ### Changed
 - The regular triangulation is built incrementally (spatially sorted
@@ -101,6 +108,16 @@
 - A closed output pipe ends the run quietly instead of printing an error.
 
 ### Fixed
+
+- Orthospheres of nearly flat tetrahedra (pocket alpha spheres, whose
+  centers are often coplanar to rounding) are computed with an error bound
+  and, when needed, in double-double (`ortho.zig`), in the alpha filtration,
+  the measure, `regular.orthoSphere` and `regular.verify`. The former
+  Gram-matrix solve put such tetrahedra in the dual complex (pocket volumes
+  up to 15% off) and made `verify` report or miss irregular faces.
+- The union-of-balls measure lost accuracy for nearly coincident balls
+  (dihedral angles and two-cap intersections), and silently used a
+  complex of perturbed weights; both are fixed or flagged.
 
 - `regular.triangulate` and `regular.delaunay` return the new
   `InputOutOfRange` error for a nonzero coordinate or lifted height outside
