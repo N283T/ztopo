@@ -104,7 +104,14 @@ carrying their own triangulation.
   because Quickhull computes it. Tested against a frozen copy of the
   Quickhull-only code on random, weighted, probe-inflated, cospherical,
   clustered, rounded, duplicated, integer, lattice, planar and protein
-  inputs.
+  inputs. An abort wastes the work done so far, at most one incremental
+  run (about a third of Quickhull's time): lattices abort within the first
+  insertions, at no measurable cost; the perturbation does not help them,
+  as their ties are coplanarities in xyz. In a sample of 620 PDB entries,
+  3 fell back, each because four atoms lie exactly in one plane of the
+  convex hull (coordinates on the 0.001 grid); those aborts come late and
+  cost 9-23% over Quickhull alone, against a total time of 0.28 of
+  Quickhull's for the whole sample.
 - **Flat inputs are triangulated in their affine hull.** When the points
   are exactly coplanar or collinear (or fewer than five), the lifted points
   span less than 4D and the hull code does not apply. Within the affine
