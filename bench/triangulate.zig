@@ -10,6 +10,7 @@
 //!   --probe R            inflate every radius by R (default 0)
 //!   --repeat K           best of K runs (default 3)
 //!   --verify             also time `regular.verify`
+//!   --unsorted           `Options.sort = false` (tetrahedra in any order)
 //!
 //! One TSV line per input: atoms, tetrahedra, redundant points, the best
 //! triangulation time in ms, atoms per second, and the verify time.
@@ -29,6 +30,7 @@ pub fn main(init: std.process.Init) !void {
     var probe: f64 = 0.0;
     var repeat: usize = 3;
     var do_verify = false;
+    var sorted = true;
     var inputs: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -44,6 +46,8 @@ pub fn main(init: std.process.Init) !void {
             repeat = @max(1, try std.fmt.parseInt(usize, args[i], 10));
         } else if (std.mem.eql(u8, a, "--verify")) {
             do_verify = true;
+        } else if (std.mem.eql(u8, a, "--unsorted")) {
+            sorted = false;
         } else if (std.mem.startsWith(u8, a, "--")) {
             return usage();
         } else {
@@ -94,7 +98,7 @@ pub fn main(init: std.process.Init) !void {
         var verify_ms: f64 = 0.0;
         for (0..repeat) |_| {
             const t0 = std.Io.Clock.awake.now(io);
-            var tri = try regular.triangulate(gpa, points.items, weights, .{});
+            var tri = try regular.triangulate(gpa, points.items, weights, .{ .sort = sorted });
             const t1 = std.Io.Clock.awake.now(io);
             defer tri.deinit(gpa);
             best = @min(best, ms(t0, t1));
@@ -127,6 +131,6 @@ fn ms(t0: std.Io.Timestamp, t1: std.Io.Timestamp) f64 {
 }
 
 fn usage() error{Usage} {
-    std.debug.print("usage: bench-triangulate [--weights vdw|zero] [--probe R] [--repeat K] [--verify] FILE|random:N...\n", .{});
+    std.debug.print("usage: bench-triangulate [--weights vdw|zero] [--probe R] [--repeat K] [--verify] [--unsorted] FILE|random:N...\n", .{});
     return error.Usage;
 }
