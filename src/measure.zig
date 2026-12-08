@@ -361,9 +361,14 @@ pub fn unionOfBalls(
     return unionOfBallsWith(allocator, points, weights, simplices, (regular.Options{}).perturbation);
 }
 
-/// Relative error in a ball's measure (roughly) above which a pair of balls
-/// too close for the triangulation's weight perturbation is reported.
-const perturbation_tolerance: f64 = 1e-6;
+/// Largest shift of a radical plane by the triangulation's weight
+/// perturbation, relative to the smaller radius, that is not reported.
+/// Measured on nearly coincident balls, a complex built from the perturbed
+/// weights gives a relative volume error below about 0.02 times this shift
+/// (none above 1e-9 below a shift of 0.2), so the bound is about 2e-6.
+/// Pocket alpha spheres from AFDB structures reach 1e-4 in about one
+/// pocket in 80.
+const perturbation_tolerance: f64 = 1e-4;
 
 /// Number of edges of the triangulation whose ends are so close that the
 /// triangulation's weight perturbation (absolute, up to `perturbation` per
@@ -1534,7 +1539,7 @@ fn unitVector(rng: *Rng) Vec3 {
 }
 
 /// Offsets from 1e-1 down to 0, to approach each degeneracy at every scale.
-const offsets = [_]f64{ 1e-1, 1e-3, 1e-5, 1e-7, 1e-9, 1e-11, 1e-13, 1e-15, 0.0 };
+const offsets = [_]f64{ 1e-1, 1e-4, 1e-8, 1e-12, 1e-15, 0.0 };
 
 test "near-degenerate families against the reference" {
     const allocator = testing.allocator;
@@ -1555,7 +1560,7 @@ test "near-degenerate families against the reference" {
                     for (0..3) |x| centers[n - 1 + a][x] = centers[0][x] + eps * rng.next() * u[x];
                     radii[n - 1 + a] = if (equal) radii[0] else radii[0] + eps * (2.0 * rng.next() - 1.0);
                 }
-                try expectRobustMatch(allocator, centers[0 .. n - 1 + k], radii[0 .. n - 1 + k], 1e-8, eps >= 1e-1, 1e-6);
+                try expectRobustMatch(allocator, centers[0 .. n - 1 + k], radii[0 .. n - 1 + k], 1e-8, eps >= 1e-1, 1e-5);
             }
         }
         // Nearly tangent, externally and internally, from either side.

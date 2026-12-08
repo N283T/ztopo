@@ -148,8 +148,8 @@ carrying their own triangulation.
   membership cannot be decided is counted in `Filtration.uncertain`.
 - **Union of balls is only as exact as its complex.** The triangulation
   perturbs weights by up to 1e-7 A^2 while the complex and measure use the
-  given ones; for balls closer than about 0.1 A / r this moves radical
-  planes visibly and the measure is flagged (`Measure.uncertain`), as is a
+  given ones; for balls closer than about 1e-3 A^2 / r this moves radical
+  planes enough to matter and the measure is flagged (`Measure.uncertain`), as is a
   dual complex that is not regular for the measured weights.
   `measure.unionOfBallsOf` runs the pipeline on weights perturbed by a
   relative 7.5e-9 with an unperturbed triangulation, so everything sees the
