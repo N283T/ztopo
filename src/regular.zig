@@ -569,6 +569,7 @@ fn lessTet(_: void, a: [4]u32, b: [4]u32) bool {
     return std.mem.order(u32, &a, &b) == .lt;
 }
 
+/// Counts saturate at `maxInt(u32)`.
 pub const Report = struct {
     /// Triangles shared by more than two tetrahedra (must be 0).
     non_manifold_faces: u32 = 0,
@@ -597,9 +598,23 @@ pub fn verify(
     tets: []const [4]u32,
     tol: f64,
 ) Allocator.Error!Report {
+    if (tets.len == 0) return .{};
+    // Faces are packed as `tet << 2 | position`; 32 bits hold them up to
+    // 2^30 tetrahedra, which covers any realistic input at half the memory.
+    if (tets.len <= std.math.maxInt(u32) / 4) return verifyIndexed(u32, allocator, points, weights, tets, tol);
+    return verifyIndexed(u64, allocator, points, weights, tets, tol);
+}
+
+/// `verify` with faces, group bounds and table slots indexed by `Index`.
+fn verifyIndexed(
+    comptime Index: type,
+    allocator: Allocator,
+    points: []const Vec3,
+    weights: []const f64,
+    tets: []const [4]u32,
+    tol: f64,
+) Allocator.Error!Report {
     var report: Report = .{};
-    if (tets.len == 0) return report;
-    if (tets.len > std.math.maxInt(u32) / 4) return error.OutOfMemory;
 
     // Faces as `tet << 2 | omitted position`, grouped by their first
     // vertex with a counting sort that keeps tetrahedron order.
@@ -607,7 +622,7 @@ pub fn verify(
     for (tets) |t| {
         for (t) |v| vertices = @max(vertices, @as(usize, v) + 1);
     }
-    const start = try allocator.alloc(u32, vertices + 1);
+    const start = try allocator.alloc(Index, vertices + 1);
     defer allocator.free(start);
     @memset(start, 0);
     for (tets) |t| {
@@ -617,7 +632,7 @@ pub fn verify(
         start[t[0] + 1] += 3;
     }
     for (1..vertices + 1) |i| start[i] += start[i - 1];
-    const faces = try allocator.alloc(u32, 4 * tets.len);
+    const faces = try allocator.alloc(Index, 4 * tets.len);
     defer allocator.free(faces);
     for (tets, 0..) |t, ti| {
         for (0..4) |skip| {
@@ -639,10 +654,10 @@ pub fn verify(
     // Within a group, equal faces meet in a small open-addressing table
     // keyed by the other two vertices; slots hold the first two faces (in
     // tetrahedron order) and the count.
-    const Slot = struct { key: u64 = 0, stamp: u32 = 0, count: u32 = 0, face: [2]u32 = .{ 0, 0 } };
+    const Slot = struct { key: u64 = 0, stamp: u32 = 0, count: u32 = 0, face: [2]Index = .{ 0, 0 } };
     var table: []Slot = &.{};
     defer allocator.free(table);
-    var used: std.ArrayList(u32) = .empty;
+    var used: std.ArrayList(Index) = .empty;
     defer used.deinit(allocator);
     var stamp: u32 = 0;
     var shift: u6 = 0;
@@ -669,7 +684,7 @@ pub fn verify(
         try used.ensureTotalCapacity(allocator, end - begin);
         const mask = table.len - 1;
         for (faces[begin..end]) |face| {
-            const f = faceKey(tets[face >> 2], face & 3);
+            const f = faceKey(tets[face >> 2], @intCast(face & 3));
             const key = @as(u64, f[1]) << 32 | f[2];
             var i: usize = @intCast((key *% 0x9e3779b97f4a7c15) >> shift);
             while (true) : (i = (i + 1) & mask) {
@@ -681,7 +696,7 @@ pub fn verify(
                 }
                 if (slot.key == key) {
                     if (slot.count < 2) slot.face[slot.count] = face;
-                    slot.count += 1;
+                    slot.count +|= 1;
                     break;
                 }
             }
@@ -689,16 +704,16 @@ pub fn verify(
         for (used.items) |si| {
             const slot = table[si];
             if (slot.count == 1) {
-                report.boundary_faces += 1;
+                report.boundary_faces +|= 1;
                 continue;
             }
             if (slot.count > 2) {
-                report.non_manifold_faces += 1;
+                report.non_manifold_faces +|= 1;
                 continue;
             }
             const fa = slot.face[0];
             const fb = slot.face[1];
-            const f = faceKey(tets[fa >> 2], fa & 3);
+            const f = faceKey(tets[fa >> 2], @intCast(fa & 3));
             const opp_a = tets[fa >> 2][fa & 3];
             const opp_b = tets[fb >> 2][fb & 3];
             const a = points[f[0]];
@@ -707,7 +722,7 @@ pub fn verify(
             const va = volume6(a, b, c, points[opp_a]);
             const vb = volume6(a, b, c, points[opp_b]);
             if (va * vb > 0.0) {
-                report.overlapping_pairs += 1;
+                report.overlapping_pairs +|= 1;
                 continue;
             }
             across[fa] = opp_b;
@@ -726,7 +741,7 @@ pub fn verify(
             if (o == no_vertex) continue;
             const ex = sphere.excess(points[o], weights[o]);
             report.worst_excess = @min(report.worst_excess, ex);
-            if (ex < -tol) report.irregular_faces += 1;
+            if (ex < -tol) report.irregular_faces +|= 1;
         }
     }
     return report;
@@ -1004,6 +1019,33 @@ test "triangulate: cospherical points all survive" {
     try testing.expectEqual(@as(usize, 0), tri.redundant.len);
     const report = try verify(allocator, &pts, &ws, tri.tets, 1e-5);
     try testing.expect(report.ok());
+}
+
+test "verify: 64-bit face indices give the same report" {
+    // Inputs over 2^30 tetrahedra take the u64 path; check it on a small
+    // one, also with defects (a repeated tetrahedron, an overlap).
+    const allocator = testing.allocator;
+    var rng = Rng{ .state = 5 };
+    var pts: [300]Vec3 = undefined;
+    var ws: [300]f64 = undefined;
+    for (&pts, &ws) |*p, *w| {
+        p.* = .{ rng.next() * 20.0, rng.next() * 20.0, rng.next() * 20.0 };
+        w.* = 1.0 + rng.next();
+    }
+    var tri = try triangulate(allocator, &pts, &ws, .{});
+    defer tri.deinit(allocator);
+    const bad = try allocator.alloc([4]u32, tri.tets.len + 2);
+    defer allocator.free(bad);
+    @memcpy(bad[0..tri.tets.len], tri.tets);
+    bad[tri.tets.len] = tri.tets[7];
+    bad[tri.tets.len + 1] = .{ tri.tets[3][0], tri.tets[3][1], tri.tets[3][2], tri.tets[9][3] };
+    for ([_][]const [4]u32{ tri.tets, bad }) |tets| {
+        const a = try verifyIndexed(u32, allocator, &pts, &ws, tets, 1e-5);
+        const b = try verifyIndexed(u64, allocator, &pts, &ws, tets, 1e-5);
+        try testing.expectEqual(a, b);
+        try testing.expectEqual(a, try verify(allocator, &pts, &ws, tets, 1e-5));
+        try testing.expectEqual(tets.ptr != bad.ptr, a.ok());
+    }
 }
 
 /// Triangulate an m x m x m grid of equal balls and check that no point is
