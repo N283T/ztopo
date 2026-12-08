@@ -135,6 +135,23 @@ const Builder = struct {
         return if (k % 2 == 0) s else -s;
     }
 
+    /// Whether `p` lies on the vertical hyperplane of the infinite facet
+    /// `f` only because it is straight below one of f's vertices (the same
+    /// xyz, a strictly lower lift). That vertex stops being one, and f is
+    /// replaced like a visible facet: the cone facet that takes its place
+    /// has the same hyperplane with p instead of the vertex. Any other zero
+    /// is a tie.
+    fn buriesVertex(b: *const Builder, f: *const Facet, p: u32) bool {
+        if (b.isFinite(f.verts)) return false;
+        const x = b.lifted[p];
+        for (f.verts) |v| {
+            if (v == b.inf) continue;
+            const y = b.lifted[v];
+            if (y[0] == x[0] and y[1] == x[1] and y[2] == x[2] and y[3] > x[3]) return true;
+        }
+        return false;
+    }
+
     fn isFinite(b: *const Builder, v: [4]u32) bool {
         return v[0] != b.inf and v[1] != b.inf and v[2] != b.inf and v[3] != b.inf;
     }
@@ -142,10 +159,9 @@ const Builder = struct {
     fn newFacet(b: *Builder, v: [4]u32) Allocator.Error!u32 {
         var f: Facet = .{ .normal = @splat(0), .err = 0, .verts = v, .mark = 0 };
         if (b.isFinite(v)) {
-            const plane = predicates.Plane4.initUnscaled(b.lifted[v[0]], b.lifted[v[1]], b.lifted[v[2]], b.lifted[v[3]]);
+            const plane = predicates.Plane4.normalWithBound(b.lifted[v[0]], b.lifted[v[1]], b.lifted[v[2]], b.lifted[v[3]]);
             f.normal = plane.normal;
-            const e = plane.err;
-            f.err = @max(@max(e[0], e[1]), @max(e[2], e[3])) * (1.0 + 0x1p-40);
+            f.err = plane.err;
         }
         if (b.free.pop()) |slot| {
             b.facets.items[slot] = f;
@@ -261,8 +277,11 @@ const Builder = struct {
                 const g = &b.facets.items[packed_nbr >> 2];
                 if (g.mark == visible) continue;
                 if (g.mark != not_visible) {
-                    const s = if (quick[i] != 0) quick[i] else b.side(g, p);
-                    if (s == 0) return error.Tie;
+                    var s = if (quick[i] != 0) quick[i] else b.side(g, p);
+                    if (s == 0) {
+                        if (!b.buriesVertex(g, p)) return error.Tie;
+                        s = 1;
+                    }
                     if (s > 0) {
                         g.mark = visible;
                         b.stack.appendAssumeCapacity(packed_nbr >> 2);

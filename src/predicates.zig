@@ -334,6 +334,14 @@ inline fn minor3(e1: Vec4, e2: Vec4, e3: Vec4, comptime cols: [3]usize) [2]f64 {
     return .{ det, perm };
 }
 
+/// The 3x3 determinant of `minor3` without the permanent.
+inline fn det3cols(e1: Vec4, e2: Vec4, e3: Vec4, comptime cols: [3]usize) f64 {
+    const i = cols[0];
+    const j = cols[1];
+    const k = cols[2];
+    return e1[i] * (e2[j] * e3[k] - e2[k] * e3[j]) - e1[j] * (e2[i] * e3[k] - e2[k] * e3[i]) + e1[k] * (e2[i] * e3[j] - e2[j] * e3[i]);
+}
+
 /// The oriented hyperplane through four 4D points a, b, c, d, prepared for
 /// repeated orientation tests: `side(x)` is the exact sign of
 /// orient4d(a, b, c, d, x).
@@ -382,6 +390,29 @@ pub const Plane4 = struct {
             .normal = .{ n[0] * s, n[1] * s, n[2] * s, n[3] * s },
             .err = .{ m0[1] * k, m1[1] * k, m2[1] * k, m3[1] * k },
         };
+    }
+
+    /// The unscaled normal of `initUnscaled` with a single, cruder error
+    /// coefficient: |dot(normal, x - a) - exact| <= err * |x - a|_1. Each
+    /// permanent in `init` is at most the product of the rows' 1-norms
+    /// (expanding that product gives every permutation term and more, all
+    /// nonnegative), so this bounds every per-coordinate coefficient; the
+    /// factor 2 covers the rounding of the norms. Cheaper to set up, and as
+    /// decisive away from degeneracy.
+    pub fn normalWithBound(a: Vec4, b: Vec4, c: Vec4, d: Vec4) struct { normal: Vec4, err: f64 } {
+        var e1: Vec4 = undefined;
+        var e2: Vec4 = undefined;
+        var e3: Vec4 = undefined;
+        for (0..4) |i| {
+            e1[i] = b[i] - a[i];
+            e2[i] = c[i] - a[i];
+            e3[i] = d[i] - a[i];
+        }
+        const n = Vec4{ -det3cols(e1, e2, e3, .{ 1, 2, 3 }), det3cols(e1, e2, e3, .{ 0, 2, 3 }), -det3cols(e1, e2, e3, .{ 0, 1, 3 }), det3cols(e1, e2, e3, .{ 0, 1, 2 }) };
+        const n1 = @abs(e1[0]) + @abs(e1[1]) + @abs(e1[2]) + @abs(e1[3]);
+        const n2 = @abs(e2[0]) + @abs(e2[1]) + @abs(e2[2]) + @abs(e2[3]);
+        const n3 = @abs(e3[0]) + @abs(e3[1]) + @abs(e3[2]) + @abs(e3[3]);
+        return .{ .normal = n, .err = 2.0 * plane4_bound * (n1 * n2 * n3) };
     }
 
     /// Filtered value: the approximate signed distance of x and whether its

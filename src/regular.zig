@@ -186,17 +186,21 @@ fn jitter(i: usize) f64 {
 /// points, are triangulated in their affine hull (see `Triangulation.dim`).
 pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const f64, options: Options) Error!Triangulation {
     if (points.len != weights.len or points.len == 0) return error.InsufficientPoints;
-    return triangulateLifted(allocator, points, weights, options);
+    return triangulateLifted(allocator, points, weights, options, .auto);
 }
 
 /// Delaunay triangulation of `points`: `triangulate` with all weights zero,
 /// without a weights slice. The result is identical.
 pub fn delaunay(allocator: Allocator, points: []const Vec3, options: Options) Error!Triangulation {
     if (points.len == 0) return error.InsufficientPoints;
-    return triangulateLifted(allocator, points, null, options);
+    return triangulateLifted(allocator, points, null, options, .auto);
 }
 
-fn triangulateLifted(allocator: Allocator, points: []const Vec3, weights: ?[]const f64, options: Options) Error!Triangulation {
+/// `auto` is the incremental construction with Quickhull as fallback; the
+/// tests also run Quickhull alone.
+const Method = enum { auto, quickhull };
+
+fn triangulateLifted(allocator: Allocator, points: []const Vec3, weights: ?[]const f64, options: Options, method: Method) Error!Triangulation {
     const n = points.len;
 
     // Lift relative to the centroid: the lift changes by an affine function,
@@ -237,8 +241,10 @@ fn triangulateLifted(allocator: Allocator, points: []const Vec3, weights: ?[]con
 
     // Incremental construction; on an exact tie, Quickhull (see
     // `incremental.build` for why both give the same tetrahedra).
-    if (try incremental.build(allocator, lifted)) |facets| {
-        return finishTets(allocator, n, facets, options);
+    if (method == .auto) {
+        if (try incremental.build(allocator, lifted)) |facets| {
+            return finishTets(allocator, n, facets, options);
+        }
     }
 
     var hull = quickhull.buildHull(allocator, lifted) catch |err| switch (err) {
@@ -1041,4 +1047,82 @@ test "triangulate: unperturbed grid is a valid triangulation" {
     // arbitrarily but consistently.
     try expectGridOkWith(8, 50.0, 1.0, .{ .perturbation = 0.0 });
     try expectGridOkWith(10, 1.5, 2.25, .{ .perturbation = 0.0 });
+}
+
+fn expectSameAsQuickhull(points: []const Vec3, weights: []const f64, options: Options) !void {
+    const allocator = testing.allocator;
+    var fast = try triangulateLifted(allocator, points, weights, options, .auto);
+    defer fast.deinit(allocator);
+    var hull = try triangulateLifted(allocator, points, weights, options, .quickhull);
+    defer hull.deinit(allocator);
+    try testing.expectEqual(hull.dim, fast.dim);
+    try testing.expectEqualSlices([4]u32, hull.tets, fast.tets);
+    try testing.expectEqualSlices(u32, hull.redundant, fast.redundant);
+    try testing.expectEqualSlices([4]u32, hull.lower, fast.lower);
+}
+
+test "triangulate: the incremental path gives Quickhull's triangulation" {
+    const allocator = testing.allocator;
+    var rng = Rng{ .state = 2024 };
+    for ([_]usize{ 5, 9, 40, 400, 3000 }) |n| {
+        const pts = try allocator.alloc(Vec3, n);
+        defer allocator.free(pts);
+        const ws = try allocator.alloc(f64, n);
+        defer allocator.free(ws);
+        for (0..4) |kind| {
+            for (pts, ws, 0..) |*p, *w, i| {
+                p.* = .{ rng.next() * 30.0, rng.next() * 30.0, rng.next() * 30.0 };
+                const r = 1.2 + 0.8 * rng.next();
+                w.* = switch (kind) {
+                    0 => 0.0,
+                    1 => r * r,
+                    // Probe-inflated balls: many redundant points.
+                    2 => (r + 1.4) * (r + 1.4),
+                    else => r * r,
+                };
+                if (kind == 3) {
+                    // Coordinates on a 0.001 grid (as in PDB files) and
+                    // exact duplicates, some below the point they copy.
+                    for (p) |*x| x.* = @round(x.* * 1000.0) / 1000.0;
+                    if (i > 0 and i % 5 == 0) p.* = pts[i - 1];
+                }
+            }
+            try expectSameAsQuickhull(pts, ws, .{});
+        }
+    }
+}
+
+test "triangulate: lattices take the fallback and keep their result" {
+    // Exact coplanarities on the hull boundary are ties for the
+    // incremental path; the result must not change.
+    const allocator = testing.allocator;
+    const m = 5;
+    var pts: [m * m * m]Vec3 = undefined;
+    for (&pts, 0..) |*p, i| p.* = .{ @floatFromInt(i % m), @floatFromInt((i / m) % m), @floatFromInt(i / (m * m)) };
+    const ws: [m * m * m]f64 = @splat(0.25);
+    try expectSameAsQuickhull(&pts, &ws, .{});
+    var tri = try triangulate(allocator, &pts, &ws, .{});
+    defer tri.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), tri.redundant.len);
+}
+
+test "delaunay: same as zero weights; sort = false only reorders" {
+    const allocator = testing.allocator;
+    var rng = Rng{ .state = 77 };
+    var pts: [500]Vec3 = undefined;
+    for (&pts) |*p| p.* = .{ rng.next() * 20.0, rng.next() * 20.0, rng.next() * 20.0 };
+    const ws: [500]f64 = @splat(0.0);
+    var a = try triangulate(allocator, &pts, &ws, .{});
+    defer a.deinit(allocator);
+    var b = try delaunay(allocator, &pts, .{});
+    defer b.deinit(allocator);
+    try testing.expectEqualSlices([4]u32, a.tets, b.tets);
+    try testing.expectEqualSlices(u32, a.redundant, b.redundant);
+
+    var c = try delaunay(allocator, &pts, .{ .sort = false });
+    defer c.deinit(allocator);
+    for (c.tets) |t| try testing.expect(t[0] < t[1] and t[1] < t[2] and t[2] < t[3]);
+    std.mem.sort([4]u32, c.tets, {}, lessTet);
+    try testing.expectEqualSlices([4]u32, a.tets, c.tets);
+    try testing.expectError(error.InsufficientPoints, delaunay(allocator, &.{}, .{}));
 }
