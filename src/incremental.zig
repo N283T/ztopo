@@ -67,6 +67,10 @@ const Builder = struct {
     visible: std.ArrayList(u32) = .empty,
     horizon: std.ArrayList(Horizon) = .empty,
     edges: EdgeTable = .{},
+    /// The cone facets of the current insertion, in horizon order.
+    fresh: std.ArrayList(u32) = .empty,
+    /// Cone ridges to certify, as (packed side, packed other side).
+    pairs: std.ArrayList([2]u32) = .empty,
     /// Some live finite facet near the last insertion, where walks start.
     hint: u32 = 0,
     stamp: u32 = 0,
@@ -82,6 +86,8 @@ const Builder = struct {
         b.visible.deinit(b.allocator);
         b.horizon.deinit(b.allocator);
         b.edges.deinit(b.allocator);
+        b.fresh.deinit(b.allocator);
+        b.pairs.deinit(b.allocator);
     }
 
     fn xyz(b: *const Builder, i: u32) Vec3 {
@@ -137,7 +143,7 @@ const Builder = struct {
     fn newFacet(b: *Builder, v: [4]u32) Allocator.Error!u32 {
         var f: Facet = .{ .normal = @splat(0), .err = 0, .verts = v, .mark = 0 };
         if (b.isFinite(v)) {
-            const plane = predicates.Plane4.init(b.lifted[v[0]], b.lifted[v[1]], b.lifted[v[2]], b.lifted[v[3]]);
+            const plane = predicates.Plane4.initUnscaled(b.lifted[v[0]], b.lifted[v[1]], b.lifted[v[2]], b.lifted[v[3]]);
             f.normal = plane.normal;
             const e = plane.err;
             f.err = @max(@max(e[0], e[1]), @max(e[2], e[3])) * (1.0 + 0x1p-40);
@@ -292,8 +298,8 @@ const Builder = struct {
         // quickhull4d); p goes last, which takes 3 - pos transpositions.
         try b.edges.begin(b.allocator, b.horizon.items.len * 3);
         var finite_new: u32 = none;
-        var pairs: usize = 0;
-        for (b.horizon.items) |h| {
+        try b.fresh.resize(b.allocator, b.horizon.items.len);
+        for (b.horizon.items, b.fresh.items) |h, *fresh| {
             const v = b.facets.items[h.facet].verts;
             var r: [3]u32 = undefined;
             var j: usize = 0;
@@ -304,31 +310,35 @@ const Builder = struct {
             }
             if ((3 - h.pos) % 2 == 1) std.mem.swap(u32, &r[0], &r[1]);
             const nf = try b.newFacet(.{ r[0], r[1], r[2], p });
+            fresh.* = nf;
             const links = b.links.items;
             links[nf][3] = h.nbr;
             links[h.nbr >> 2][h.nbr & 3] = nf << 2 | 3;
-            if (b.isFinite(b.facets.items[nf].verts)) finite_new = nf;
-            // The other three ridges contain p and two of r; the cone
-            // facet on the other side shares those two.
-            inline for (.{ [2]u8{ 1, 2 }, [2]u8{ 0, 2 }, [2]u8{ 0, 1 } }, 0..) |pair, ri_usize| {
-                const ri: u32 = ri_usize;
-                const e = b.edges.getOrPut(r[pair[0]], r[pair[1]]);
-                if (!e.found) {
-                    e.slot.value = nf << 2 | ri;
-                } else {
-                    const other = e.slot.value;
-                    if (other == none) return error.Tie;
-                    links[nf][ri] = other;
-                    links[other >> 2][other & 3] = nf << 2 | ri;
-                    e.slot.value = none;
-                    pairs += 1;
-                    try b.certify(nf, b.facets.items[other >> 2].verts[other & 3]);
-                }
+            if (b.isFinite(r ++ [1]u32{p})) finite_new = nf;
+            // The ridge opposite r[j] is (e, p) for an edge e of the
+            // horizon triangle r; with the facets consistently oriented, the
+            // cone facet on its other side has e in the opposite direction.
+            // Ridge j's edge, directed: r1 -> r2, r2 -> r0, r0 -> r1.
+            inline for (0..3) |jj| {
+                if (!b.edges.put(r[(jj + 1) % 3], r[(jj + 2) % 3], nf << 2 | @as(u32, jj))) return error.Tie;
             }
         }
-        // Every cone ridge must have been paired: the horizon is a closed
-        // surface. Otherwise some link is unset.
-        if (2 * pairs != 3 * b.horizon.items.len) return error.Tie;
+        b.pairs.clearRetainingCapacity();
+        try b.pairs.ensureTotalCapacity(b.allocator, 3 * b.fresh.items.len);
+        const links = b.links.items;
+        for (b.fresh.items) |nf| {
+            const r = b.facets.items[nf].verts;
+            inline for (0..3) |jj| {
+                const other = b.edges.get(r[(jj + 2) % 3], r[(jj + 1) % 3]) orelse return error.Tie;
+                const here: u32 = nf << 2 | @as(u32, jj);
+                links[nf][jj] = other;
+                // Each ridge is certified once, from the side with the
+                // smaller packed index.
+                b.pairs.items.ptr[b.pairs.items.len] = .{ here, other };
+                b.pairs.items.len += @intFromBool(here < other);
+            }
+        }
+        for (b.pairs.items) |pair| try b.certify(pair[0] >> 2, b.facets.items[pair[1] >> 2].verts[pair[1] & 3]);
         for (b.visible.items) |f| b.facets.items[f].verts[0] = none;
         try b.free.appendSlice(b.allocator, b.visible.items);
         if (finite_new == none) return error.Tie;
@@ -354,7 +364,7 @@ const Builder = struct {
     }
 };
 
-/// Map from an unordered vertex pair to a packed (facet, ridge), cleared in
+/// Map from a directed vertex pair to a packed (facet, ridge), cleared in
 /// O(1) per cone by bumping a stamp.
 const EdgeTable = struct {
     const Slot = struct { key: u64 = 0, stamp: u32 = 0, value: u32 = 0 };
@@ -384,17 +394,29 @@ const EdgeTable = struct {
         }
     }
 
-    fn getOrPut(self: *EdgeTable, a: u32, b: u32) struct { slot: *Slot, found: bool } {
-        const key = (@as(u64, @min(a, b)) << 32) | @max(a, b);
+    /// Insert the directed edge a -> b; false if it is already there.
+    fn put(self: *EdgeTable, a: u32, b: u32, value: u32) bool {
+        const key = (@as(u64, a) << 32) | b;
         const mask = self.slots.len - 1;
         var i: usize = @intCast((key *% 0x9e3779b97f4a7c15) >> self.shift);
         while (true) : (i = (i + 1) & mask) {
             const s = &self.slots[i];
             if (s.stamp != self.stamp) {
-                s.* = .{ .key = key, .stamp = self.stamp };
-                return .{ .slot = s, .found = false };
+                s.* = .{ .key = key, .stamp = self.stamp, .value = value };
+                return true;
             }
-            if (s.key == key) return .{ .slot = s, .found = true };
+            if (s.key == key) return false;
+        }
+    }
+
+    fn get(self: *const EdgeTable, a: u32, b: u32) ?u32 {
+        const key = (@as(u64, a) << 32) | b;
+        const mask = self.slots.len - 1;
+        var i: usize = @intCast((key *% 0x9e3779b97f4a7c15) >> self.shift);
+        while (true) : (i = (i + 1) & mask) {
+            const s = &self.slots[i];
+            if (s.stamp != self.stamp) return null;
+            if (s.key == key) return s.value;
         }
     }
 };

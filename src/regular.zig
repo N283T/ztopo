@@ -324,7 +324,7 @@ fn sortTets(allocator: Allocator, tets: [][4]u32, n: usize) Allocator.Error!void
         while (i < run.len) : (i += 1) {
             const x = run[i];
             var j = i;
-            while (j > 0 and lessTet({}, x, run[j - 1])) : (j -= 1) run[j] = run[j - 1];
+            while (j > 0 and lessTail(x, run[j - 1])) : (j -= 1) run[j] = run[j - 1];
             run[j] = x;
         }
         begin = end;
@@ -540,6 +540,13 @@ fn lowerHull3(allocator: Allocator, lifted: []const quickhull.Vec4, pair: [2]u8,
     }
     if (cells.items.len == 0) return error.DegenerateInput;
     return finishLower(allocator, n, 2, &cells);
+}
+
+/// Lexicographic order of the last three entries.
+inline fn lessTail(a: [4]u32, b: [4]u32) bool {
+    const ka = @as(u64, a[1]) << 32 | a[2];
+    const kb = @as(u64, b[1]) << 32 | b[2];
+    return ka < kb or (ka == kb and a[3] < b[3]);
 }
 
 fn lessTet(_: void, a: [4]u32, b: [4]u32) bool {

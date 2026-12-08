@@ -296,6 +296,18 @@ pub const Plane4 = struct {
     err: Vec4,
 
     pub fn init(a: Vec4, b: Vec4, c: Vec4, d: Vec4) Plane4 {
+        return initScaled(a, b, c, d, true);
+    }
+
+    /// Like `init` without normalizing the normal (no square root or
+    /// division): `normal` has the length of the cofactor vector. Signs,
+    /// and so the filter, are unaffected; the error bound is the one `init`
+    /// uses when it cannot scale.
+    pub fn initUnscaled(a: Vec4, b: Vec4, c: Vec4, d: Vec4) Plane4 {
+        return initScaled(a, b, c, d, false);
+    }
+
+    inline fn initScaled(a: Vec4, b: Vec4, c: Vec4, d: Vec4, comptime normalize: bool) Plane4 {
         var e1: Vec4 = undefined;
         var e2: Vec4 = undefined;
         var e3: Vec4 = undefined;
@@ -311,8 +323,10 @@ pub const Plane4 = struct {
         const m2 = minor3(e1, e2, e3, .{ 0, 1, 3 });
         const m3 = minor3(e1, e2, e3, .{ 0, 1, 2 });
         const n = Vec4{ -m0[0], m1[0], -m2[0], m3[0] };
-        const len = @sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2] + n[3] * n[3]);
-        const s: f64 = if (len > 0x1p-500 and len < 0x1p500) 1.0 / len else 1.0;
+        const s: f64 = if (normalize) scale: {
+            const len = @sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2] + n[3] * n[3]);
+            break :scale if (len > 0x1p-500 and len < 0x1p500) 1.0 / len else 1.0;
+        } else 1.0;
         const k = plane4_bound * s;
         return .{
             .normal = .{ n[0] * s, n[1] * s, n[2] * s, n[3] * s },
