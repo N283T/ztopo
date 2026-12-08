@@ -18,6 +18,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const quickhull = @import("quickhull4d.zig");
+const incremental = @import("incremental.zig");
 const predicates = @import("predicates.zig");
 
 pub const Vec3 = [3]f64;
@@ -153,6 +154,10 @@ pub const Options = struct {
     /// result is the regular triangulation of weights within this distance of
     /// the input. Set to 0 to disable.
     perturbation: f64 = 1e-7,
+    /// Sort the tetrahedra lexicographically. When false they come in an
+    /// unspecified (but deterministic) order, each still with ascending
+    /// vertices; `redundant`, `dim` and `lower` are unaffected.
+    sort: bool = true,
 };
 
 /// Uniform value in [-1, 1) from a point index (splitmix64).
@@ -180,13 +185,25 @@ fn jitter(i: usize) f64 {
 /// Points that all lie in a plane or on a line, and inputs of fewer than 5
 /// points, are triangulated in their affine hull (see `Triangulation.dim`).
 pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const f64, options: Options) Error!Triangulation {
+    if (points.len != weights.len or points.len == 0) return error.InsufficientPoints;
+    return triangulateLifted(allocator, points, weights, options);
+}
+
+/// Delaunay triangulation of `points`: `triangulate` with all weights zero,
+/// without a weights slice. The result is identical.
+pub fn delaunay(allocator: Allocator, points: []const Vec3, options: Options) Error!Triangulation {
+    if (points.len == 0) return error.InsufficientPoints;
+    return triangulateLifted(allocator, points, null, options);
+}
+
+fn triangulateLifted(allocator: Allocator, points: []const Vec3, weights: ?[]const f64, options: Options) Error!Triangulation {
     const n = points.len;
-    if (n != weights.len or n == 0) return error.InsufficientPoints;
 
     // Lift relative to the centroid: the lift changes by an affine function,
     // so the hull is combinatorially unchanged while magnitudes shrink.
     var c: Vec3 = .{ 0, 0, 0 };
-    for (points, weights) |p, w| {
+    for (points, 0..) |p, i| {
+        const w = if (weights) |ws| ws[i] else 0.0;
         if (!std.math.isFinite(p[0] + p[1] + p[2] + w)) return error.NonFiniteInput;
         for (0..3) |a| c[a] += p[a];
     }
@@ -195,7 +212,8 @@ pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const 
     const lifted = try allocator.alloc(quickhull.Vec4, n);
     defer allocator.free(lifted);
     var extent: f64 = 0.0;
-    for (points, weights, lifted, 0..) |p, w, *l, i| {
+    for (points, lifted, 0..) |p, *l, i| {
+        const w = if (weights) |ws| ws[i] else 0.0;
         const q = sub(p, c);
         l.* = .{ p[0], p[1], p[2], dot(q, q) - w + options.perturbation * jitter(i) };
         for (q) |x| extent = @max(extent, @abs(x));
@@ -208,6 +226,21 @@ pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const 
     }
 
     if (n < 5) return lowerDimensional(allocator, points, lifted);
+    // Quickhull's start decides whether the input counts as
+    // full-dimensional; the fast path only runs when it does, so both paths
+    // fail on the same inputs.
+    const simplex = quickhull.findInitialSimplex(lifted) catch return lowerDimensional(allocator, points, lifted);
+    const s = simplex;
+    if (predicates.orient4d(lifted[s[0]], lifted[s[1]], lifted[s[2]], lifted[s[3]], lifted[s[4]]) == 0) {
+        return lowerDimensional(allocator, points, lifted);
+    }
+
+    // Incremental construction; on an exact tie, Quickhull (see
+    // `incremental.build` for why both give the same tetrahedra).
+    if (try incremental.build(allocator, lifted)) |facets| {
+        return finishTets(allocator, n, facets, options);
+    }
+
     var hull = quickhull.buildHull(allocator, lifted) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InsufficientPoints => return error.InsufficientPoints,
@@ -217,34 +250,86 @@ pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const 
 
     var tets: std.ArrayList([4]u32) = .empty;
     errdefer tets.deinit(allocator);
-    const used = try allocator.alloc(bool, n);
-    defer allocator.free(used);
-    @memset(used, false);
-
     for (hull.facets) |f| {
-        var v = f.vertices;
+        const v = f.vertices;
         // The outward normal's lifted component is the orientation of the
         // projected tetrahedron (the facet's vertex order makes outside
         // positive). Lower facets have it negative; zero is a vertical facet,
         // whose projection is flat.
         if (predicates.orient3d(points[v[0]], points[v[1]], points[v[2]], points[v[3]]) >= 0) continue;
-        std.mem.sort(u32, &v, {}, std.sort.asc(u32));
         try tets.append(allocator, v);
-        for (v) |vi| used[vi] = true;
     }
     if (tets.items.len == 0) return error.DegenerateInput;
+    return finishTets(allocator, n, try tets.toOwnedSlice(allocator), options);
+}
 
-    std.mem.sort([4]u32, tets.items, {}, lessTet);
-
-    var redundant: std.ArrayList(u32) = .empty;
-    errdefer redundant.deinit(allocator);
-    for (used, 0..) |u, i| {
-        if (!u) try redundant.append(allocator, @intCast(i));
+/// Takes ownership of `tets` (lower facets of the lifted hull): sorts each
+/// tetrahedron's vertices, the list if asked, and finds the redundant points.
+fn finishTets(allocator: Allocator, n: usize, tets: [][4]u32, options: Options) Error!Triangulation {
+    errdefer allocator.free(tets);
+    const used = try allocator.alloc(bool, n);
+    defer allocator.free(used);
+    @memset(used, false);
+    for (tets) |*t| {
+        t.* = sort4(t.*);
+        for (t) |v| used[v] = true;
     }
+    if (options.sort) try sortTets(allocator, tets, n);
 
-    const tets_owned = try tets.toOwnedSlice(allocator);
-    errdefer allocator.free(tets_owned);
-    return .{ .tets = tets_owned, .redundant = try redundant.toOwnedSlice(allocator) };
+    var count: usize = 0;
+    for (used) |u| count += @intFromBool(!u);
+    const redundant = try allocator.alloc(u32, count);
+    count = 0;
+    for (used, 0..) |u, i| {
+        if (!u) {
+            redundant[count] = @intCast(i);
+            count += 1;
+        }
+    }
+    return .{ .tets = tets, .redundant = redundant };
+}
+
+/// The four values in ascending order (a sorting network).
+fn sort4(t: [4]u32) [4]u32 {
+    var v = t;
+    inline for (.{ .{ 0, 1 }, .{ 2, 3 }, .{ 0, 2 }, .{ 1, 3 }, .{ 1, 2 } }) |p| {
+        const lo = @min(v[p[0]], v[p[1]]);
+        const hi = @max(v[p[0]], v[p[1]]);
+        v[p[0]] = lo;
+        v[p[1]] = hi;
+    }
+    return v;
+}
+
+/// Lexicographic sort of tetrahedra with ascending vertices below `n`:
+/// counting sort by the first vertex, then insertion sort of the (short)
+/// runs that share it.
+fn sortTets(allocator: Allocator, tets: [][4]u32, n: usize) Allocator.Error!void {
+    const start = try allocator.alloc(u32, n + 1);
+    defer allocator.free(start);
+    @memset(start, 0);
+    for (tets) |t| start[t[0] + 1] += 1;
+    for (1..n + 1) |i| start[i] += start[i - 1];
+    const tmp = try allocator.alloc([4]u32, tets.len);
+    defer allocator.free(tmp);
+    for (tets) |t| {
+        tmp[start[t[0]]] = t;
+        start[t[0]] += 1;
+    }
+    // start[v] is now the end of run v.
+    var begin: usize = 0;
+    for (start[0..n]) |end| {
+        const run = tmp[begin..end];
+        var i: usize = 1;
+        while (i < run.len) : (i += 1) {
+            const x = run[i];
+            var j = i;
+            while (j > 0 and lessTet({}, x, run[j - 1])) : (j -= 1) run[j] = run[j - 1];
+            run[j] = x;
+        }
+        begin = end;
+    }
+    @memcpy(tets, tmp);
 }
 
 /// Exact sign of the orientation of three points in the plane of the

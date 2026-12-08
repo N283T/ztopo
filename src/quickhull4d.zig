@@ -107,7 +107,7 @@ inline fn facetDist(f: Facet, points: []const Vec4, pi: u32) f64 {
 // ===== Initial simplex =====
 
 /// Find 5 affinely independent points to form a non-degenerate 4-simplex.
-fn findInitialSimplex(points: []const Vec4) ![5]u32 {
+pub fn findInitialSimplex(points: []const Vec4) ![5]u32 {
     const n = points.len;
     if (n < 5) return error.InsufficientPoints;
 

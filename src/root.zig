@@ -23,5 +23,6 @@ pub const analyzeWeighted = pipeline.analyzeWeighted;
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("quickhull4d.zig");
+    _ = @import("incremental.zig");
     _ = @import("predicates.zig");
 }
