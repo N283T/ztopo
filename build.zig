@@ -62,6 +62,21 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
+    // Triangulation timings; always optimized unless -Doptimize says otherwise.
+    const bench_exe = b.addExecutable(.{
+        .name = "bench-triangulate",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/triangulate.zig"),
+            .target = target,
+            .optimize = if (optimize == .debug) .fast else optimize,
+            .imports = &.{.{ .name = "ztopo", .module = mod }},
+        }),
+    });
+    const bench_step = b.step("bench-triangulate", "Time the regular triangulation (args after --)");
+    const bench_cmd = b.addRunArtifact(bench_exe);
+    bench_cmd.addPassthruArgs();
+    bench_step.dependOn(&bench_cmd.step);
+
     const tests = b.addTest(.{ .root_module = mod });
     const exe_tests = b.addTest(.{ .root_module = exe.root_module });
     const lib_tests = b.addTest(.{ .root_module = lib.root_module });
