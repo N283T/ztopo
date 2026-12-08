@@ -20,6 +20,7 @@ const Allocator = std.mem.Allocator;
 const quickhull = @import("quickhull4d.zig");
 const incremental = @import("incremental.zig");
 const predicates = @import("predicates.zig");
+const ortho = @import("ortho.zig");
 
 pub const Vec3 = [3]f64;
 
@@ -99,55 +100,15 @@ pub const OrthoSphere = struct {
     }
 };
 
-/// Returns null when the points are affinely dependent.
+/// Returns null when the points are affinely dependent, or so nearly that
+/// the sphere is not known to `ortho.tolerance` even in double-double. Solved by
+/// `ortho.orthoSphere` (certified, with a double-double retry), so a nearly flat
+/// tetrahedron gets its huge power rather than rounding noise.
 pub fn orthoSphere(pts: []const Vec3, ws: []const f64) ?OrthoSphere {
     std.debug.assert(pts.len >= 1 and pts.len <= 4 and pts.len == ws.len);
-    const k = pts.len - 1;
-    const p0 = pts[0];
-    if (k == 0) return .{ .center = p0, .power = -ws[0] };
-
-    // Unknown c = p0 + sum_j l_j e_j with e_j = p_j - p0.
-    // Conditions: 2 e_i . (c - p0) = |e_i|^2 - (w_i - w_0).
-    var e: [3]Vec3 = undefined;
-    var m: [3][4]f64 = undefined;
-    for (0..k) |i| e[i] = sub(pts[i + 1], p0);
-    var scale: f64 = 0.0;
-    for (0..k) |i| {
-        for (0..k) |j| m[i][j] = 2.0 * dot(e[i], e[j]);
-        m[i][k] = dot(e[i], e[i]) - (ws[i + 1] - ws[0]);
-        scale = @max(scale, m[i][i]);
-    }
-    // Gaussian elimination with partial pivoting on a k x k system.
-    var det_scale: f64 = 1.0;
-    for (0..k) |col| {
-        var piv = col;
-        for (col + 1..k) |r| {
-            if (@abs(m[r][col]) > @abs(m[piv][col])) piv = r;
-        }
-        if (@abs(m[piv][col]) <= 1e-14 * scale * det_scale) return null;
-        det_scale = @min(det_scale, @abs(m[piv][col]) / scale);
-        if (piv != col) std.mem.swap([4]f64, &m[piv], &m[col]);
-        for (col + 1..k) |r| {
-            const f = m[r][col] / m[col][col];
-            for (col..k + 1) |c| m[r][c] -= f * m[col][c];
-        }
-    }
-    var l: [3]f64 = undefined;
-    var i: usize = k;
-    while (i > 0) {
-        i -= 1;
-        var s = m[i][k];
-        for (i + 1..k) |j| s -= m[i][j] * l[j];
-        l[i] = s / m[i][i];
-    }
-    var d: Vec3 = .{ 0, 0, 0 };
-    for (0..k) |j| {
-        for (0..3) |a| d[a] += l[j] * e[j][a];
-    }
-    return .{
-        .center = .{ p0[0] + d[0], p0[1] + d[1], p0[2] + d[2] },
-        .power = dot(d, d) - ws[0],
-    };
+    const s = ortho.orthoSphere(pts, ws) orelse return null;
+    if (!s.reliable()) return null;
+    return .{ .center = s.center, .power = s.power };
 }
 
 pub const Options = struct {
@@ -754,15 +715,32 @@ fn verifyIndexed(
         if (opp[0] == no_vertex and opp[1] == no_vertex and opp[2] == no_vertex and opp[3] == no_vertex) continue;
         const pts = [4]Vec3{ points[t[0]], points[t[1]], points[t[2]], points[t[3]] };
         const ws = [4]f64{ weights[t[0]], weights[t[1]], weights[t[2]], weights[t[3]] };
-        const sphere = orthoSphere(&pts, &ws) orelse continue;
+        const sphere = ortho.orthoSphere(&pts, &ws) orelse continue;
         for (opp) |o| {
             if (o == no_vertex) continue;
-            const ex = sphere.excess(points[o], weights[o]);
+            const ex = certifiedExcess(sphere, &pts, &ws, points[o], weights[o], tol) orelse continue;
             report.worst_excess = @min(report.worst_excess, ex);
             if (ex < -tol) report.irregular_faces +|= 1;
         }
     }
     return report;
+}
+
+/// Power excess of `(q, wq)` over the orthosphere of `pts`, accurate to a
+/// small fraction of `tol`: the f64 value when its error bound allows,
+/// otherwise recomputed in double-double. A nearly flat tetrahedron has a huge
+/// orthosphere, and the excess of its neighbor is then a small difference
+/// of huge terms. Null when even double-double cannot resolve the sign, which only a
+/// tetrahedron flat to about 1e-22 of its size can cause.
+fn certifiedExcess(sphere: ortho.Sphere, pts: []const Vec3, ws: []const f64, q: Vec3, wq: f64, tol: f64) ?f64 {
+    const ex = sphere.excess(q, wq);
+    const err = sphere.excessErr(q, wq);
+    const slack = 1e-3 * tol;
+    if (err <= slack or ex - err >= 0.0) return ex;
+    const wide = ortho.excessWide(pts, ws, q, wq) orelse return null;
+    if (wide.err <= slack or wide.value - wide.err >= 0.0) return wide.value;
+    if (wide.value + wide.err < -tol) return wide.value;
+    return null;
 }
 
 /// The face of `t` omitting position `skip`, in order.
@@ -821,6 +799,29 @@ test "orthoSphere: two touching balls meet at power zero" {
     const s = orthoSphere(&pts, &ws).?;
     try testing.expectApproxEqAbs(@as(f64, 0.0), s.power, 1e-12);
     try testing.expectApproxEqAbs(@as(f64, 1.0), s.center[0], 1e-12);
+}
+
+test "orthoSphere and verify: nearly coplanar pocket spheres" {
+    // Alpha-sphere centers on one Voronoi facet of a protein, coplanar to
+    // rounding. The tetrahedron {0, 1, 2, 4} has orthosphere power 9.136e25
+    // (exact rational arithmetic); the former Gram-matrix solve gave -3.49
+    // and made `verify` report two irregular faces at excess -0.13.
+    const allocator = testing.allocator;
+    const pts = [_]Vec3{
+        .{ -79.89980126058686, -4.529316592578626, 3.8249664058791093 },
+        .{ -79.79227773120822, -5.512998043260147, 4.92263927115941 },
+        .{ -79.86368977956376, -5.937150802077377, 5.109485854045207 },
+        .{ -80.42374842348192, -6.924339390622948, 4.5864146594831965 },
+        .{ -81.0360452793012, -6.686716947522887, 2.895173193635079 },
+    };
+    const ws = [_]f64{ 9.070649821996291, 5.164983766520211, 4.3465919964737845, 3.7228991054662144, 7.351216503914152 };
+    const s = orthoSphere(&.{ pts[0], pts[1], pts[2], pts[4] }, &.{ ws[0], ws[1], ws[2], ws[4] }).?;
+    try testing.expectApproxEqRel(@as(f64, 9.136380161066274e25), s.power, 1e-9);
+    var tri = try triangulate(allocator, &pts, &ws, .{});
+    defer tri.deinit(allocator);
+    const report = try verify(allocator, &pts, &ws, tri.tets, 1e-5);
+    try testing.expect(report.ok());
+    try testing.expect(report.worst_excess > -1e-9);
 }
 
 test "orthoSphere: collinear points are rejected" {

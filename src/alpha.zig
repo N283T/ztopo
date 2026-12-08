@@ -33,9 +33,9 @@ pub const Filtration = struct {
     counts: Counts,
     /// Simplices whose membership in the complex at alpha = 0 (the dual
     /// complex of the balls, which `measure.unionOfBalls` uses) is not
-    /// certain: the sign of their value could not be decided, even in f128,
+    /// certain: the sign of their value could not be decided, even in double-double,
     /// beyond a near tie whose outcome does not matter. Zero for all but
-    /// pathological input (simplices flat to about 1e-24 of their size).
+    /// pathological input (simplices flat to about 1e-22 of their size).
     /// When nonzero, the union-of-balls measure from this filtration may be
     /// wrong.
     uncertain: u32 = 0,
@@ -121,7 +121,7 @@ fn FaceMap(comptime k: usize) type {
 
 /// Whether the opposite vertex `q` of a coface conflicts with (lies inside)
 /// the smallest orthosphere of face `key`: the face is then attached. Null
-/// when the sign cannot be decided even in f128.
+/// when the sign cannot be decided even in double-double.
 fn conflicts(points: []const Vec3, weights: []const f64, key: []const u32, sphere: ortho.Sphere, q: u32) ?bool {
     const ex = sphere.excess(points[q], weights[q]);
     if (@abs(ex) > sphere.excessErr(points[q], weights[q])) return ex < 0.0;
@@ -254,7 +254,7 @@ pub fn buildCells(
     for (tets) |t| {
         const s = sphereOf(points, weights, &t);
         // A tetrahedron of a triangulation is never flat, so null means
-        // flat beyond f128 resolution; its power is then unknown, but no
+        // flat beyond double-double resolution; its power is then unknown, but no
         // smaller than that of any of its faces.
         var v = if (s) |sp| sp.power else std.math.inf(f64);
         var m = memberOf(s);
