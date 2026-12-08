@@ -581,62 +581,149 @@ pub fn verify(
     tets: []const [4]u32,
     tol: f64,
 ) Allocator.Error!Report {
-    const Side = struct { tet: [2]u32, opp: [2]u32, count: u32 };
-    var faces: std.AutoHashMapUnmanaged([3]u32, Side) = .empty;
-    defer faces.deinit(allocator);
-    try faces.ensureTotalCapacity(allocator, @intCast(tets.len * 2 + 4));
-
     var report: Report = .{};
+    if (tets.len == 0) return report;
+    if (tets.len > std.math.maxInt(u32) / 4) return error.OutOfMemory;
+
+    // Faces as `tet << 2 | omitted position`, grouped by their first
+    // vertex with a counting sort that keeps tetrahedron order.
+    var vertices: usize = 0;
+    for (tets) |t| {
+        for (t) |v| vertices = @max(vertices, @as(usize, v) + 1);
+    }
+    const start = try allocator.alloc(u32, vertices + 1);
+    defer allocator.free(start);
+    @memset(start, 0);
+    for (tets) |t| {
+        // The first vertex of the face omitting position 0 is t[1], of
+        // the others t[0].
+        start[t[1] + 1] += 1;
+        start[t[0] + 1] += 3;
+    }
+    for (1..vertices + 1) |i| start[i] += start[i - 1];
+    const faces = try allocator.alloc(u32, 4 * tets.len);
+    defer allocator.free(faces);
     for (tets, 0..) |t, ti| {
         for (0..4) |skip| {
-            var key: [3]u32 = undefined;
-            var k: usize = 0;
-            for (0..4) |j| {
-                if (j == skip) continue;
-                key[k] = t[j];
-                k += 1;
-            }
-            const gop = try faces.getOrPut(allocator, key);
-            if (!gop.found_existing) gop.value_ptr.* = .{ .tet = .{ 0, 0 }, .opp = .{ 0, 0 }, .count = 0 };
-            const s = gop.value_ptr;
-            if (s.count < 2) {
-                s.tet[s.count] = @intCast(ti);
-                s.opp[s.count] = t[skip];
-            }
-            s.count += 1;
+            const first = t[if (skip == 0) 1 else 0];
+            faces[start[first]] = @intCast(ti << 2 | skip);
+            start[first] += 1;
         }
     }
+    // start[v] is now the end of group v.
 
-    var it = faces.iterator();
-    while (it.next()) |entry| {
-        const s = entry.value_ptr.*;
-        const f = entry.key_ptr.*;
-        if (s.count == 1) {
-            report.boundary_faces += 1;
-            continue;
+    // For an interior face that passes the side test, the opposite vertex
+    // of its second tetrahedron, stored at the first one's face: the
+    // orthosphere test then runs once per tetrahedron.
+    const across = try allocator.alloc(u32, 4 * tets.len);
+    defer allocator.free(across);
+    @memset(across, no_vertex);
+    var any_across = false;
+
+    // Within a group, equal faces meet in a small open-addressing table
+    // keyed by the other two vertices; slots hold the first two faces (in
+    // tetrahedron order) and the count.
+    const Slot = struct { key: u64 = 0, stamp: u32 = 0, count: u32 = 0, face: [2]u32 = .{ 0, 0 } };
+    var table: []Slot = &.{};
+    defer allocator.free(table);
+    var used: std.ArrayList(u32) = .empty;
+    defer used.deinit(allocator);
+    var stamp: u32 = 0;
+    var shift: u6 = 0;
+
+    var begin: usize = 0;
+    for (start[0..vertices]) |end| {
+        defer begin = end;
+        if (end == begin) continue;
+        const want = @max(64, std.math.ceilPowerOfTwoAssert(usize, 2 * (end - begin)));
+        if (want > table.len) {
+            allocator.free(table);
+            table = &.{};
+            table = try allocator.alloc(Slot, want);
+            @memset(table, .{});
+            stamp = 0;
+            shift = @intCast(64 - @as(u32, std.math.log2_int(usize, want)));
         }
-        if (s.count > 2) {
-            report.non_manifold_faces += 1;
-            continue;
+        stamp +%= 1;
+        if (stamp == 0) {
+            @memset(table, .{});
+            stamp = 1;
         }
-        const a = points[f[0]];
-        const b = points[f[1]];
-        const c = points[f[2]];
-        const va = volume6(a, b, c, points[s.opp[0]]);
-        const vb = volume6(a, b, c, points[s.opp[1]]);
-        if (va * vb > 0.0) {
-            report.overlapping_pairs += 1;
-            continue;
+        used.clearRetainingCapacity();
+        try used.ensureTotalCapacity(allocator, end - begin);
+        const mask = table.len - 1;
+        for (faces[begin..end]) |face| {
+            const f = faceKey(tets[face >> 2], face & 3);
+            const key = @as(u64, f[1]) << 32 | f[2];
+            var i: usize = @intCast((key *% 0x9e3779b97f4a7c15) >> shift);
+            while (true) : (i = (i + 1) & mask) {
+                const slot = &table[i];
+                if (slot.stamp != stamp) {
+                    slot.* = .{ .key = key, .stamp = stamp, .count = 1, .face = .{ face, 0 } };
+                    used.appendAssumeCapacity(@intCast(i));
+                    break;
+                }
+                if (slot.key == key) {
+                    if (slot.count < 2) slot.face[slot.count] = face;
+                    slot.count += 1;
+                    break;
+                }
+            }
         }
-        const t = tets[s.tet[0]];
+        for (used.items) |si| {
+            const slot = table[si];
+            if (slot.count == 1) {
+                report.boundary_faces += 1;
+                continue;
+            }
+            if (slot.count > 2) {
+                report.non_manifold_faces += 1;
+                continue;
+            }
+            const fa = slot.face[0];
+            const fb = slot.face[1];
+            const f = faceKey(tets[fa >> 2], fa & 3);
+            const opp_a = tets[fa >> 2][fa & 3];
+            const opp_b = tets[fb >> 2][fb & 3];
+            const a = points[f[0]];
+            const b = points[f[1]];
+            const c = points[f[2]];
+            const va = volume6(a, b, c, points[opp_a]);
+            const vb = volume6(a, b, c, points[opp_b]);
+            if (va * vb > 0.0) {
+                report.overlapping_pairs += 1;
+                continue;
+            }
+            across[fa] = opp_b;
+            any_across = true;
+        }
+    }
+    if (!any_across) return report;
+
+    for (tets, 0..) |t, ti| {
+        const opp = across[4 * ti ..][0..4];
+        if (opp[0] == no_vertex and opp[1] == no_vertex and opp[2] == no_vertex and opp[3] == no_vertex) continue;
         const pts = [4]Vec3{ points[t[0]], points[t[1]], points[t[2]], points[t[3]] };
         const ws = [4]f64{ weights[t[0]], weights[t[1]], weights[t[2]], weights[t[3]] };
         const sphere = orthoSphere(&pts, &ws) orelse continue;
-        const ex = sphere.excess(points[s.opp[1]], weights[s.opp[1]]);
-        report.worst_excess = @min(report.worst_excess, ex);
-        if (ex < -tol) report.irregular_faces += 1;
+        for (opp) |o| {
+            if (o == no_vertex) continue;
+            const ex = sphere.excess(points[o], weights[o]);
+            report.worst_excess = @min(report.worst_excess, ex);
+            if (ex < -tol) report.irregular_faces += 1;
+        }
     }
     return report;
+}
+
+/// The face of `t` omitting position `skip`, in order.
+fn faceKey(t: [4]u32, skip: u32) [3]u32 {
+    return switch (skip) {
+        0 => .{ t[1], t[2], t[3] },
+        1 => .{ t[0], t[2], t[3] },
+        2 => .{ t[0], t[1], t[3] },
+        else => .{ t[0], t[1], t[2] },
+    };
 }
 
 // ===== Tests =====

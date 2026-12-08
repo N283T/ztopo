@@ -74,7 +74,6 @@ const Builder = struct {
     /// Some live finite facet near the last insertion, where walks start.
     hint: u32 = 0,
     stamp: u32 = 0,
-    rng: u32 = 0x9e3779b9,
 
     const Horizon = struct { facet: u32, pos: u8, nbr: u32 };
 
@@ -191,13 +190,6 @@ const Builder = struct {
         b.hint = ids[4];
     }
 
-    fn random(b: *Builder) u32 {
-        b.rng ^= b.rng << 13;
-        b.rng ^= b.rng >> 17;
-        b.rng ^= b.rng << 5;
-        return b.rng;
-    }
-
     /// A facet that `p` is strictly above, or null if there is none (p is
     /// inside the hull or on its boundary below... see `insert`).
     fn locate(b: *Builder, p: u32) Abort!?u32 {
@@ -211,32 +203,26 @@ const Builder = struct {
             const f = &b.facets.items[t];
             const v = f.verts;
             const links = b.links.items[t];
-            const pts = [4]Vec3{ b.xyz(v[0]), b.xyz(v[1]), b.xyz(v[2]), b.xyz(v[3]) };
-            const r = b.random();
-            for (0..4) |j| {
-                const i = (r + j) & 3;
+            // Finite facets have orient3d < 0; p is beyond the face
+            // opposite vertex i when replacing that vertex flips it.
+            const s = predicates.orient3dSwap(.{ b.xyz(v[0]), b.xyz(v[1]), b.xyz(v[2]), b.xyz(v[3]) }, q);
+            for (0..4) |i| {
                 const g = links[i] >> 2;
-                if (g == prev) continue;
-                var w = pts;
-                w[i] = q;
-                // Finite facets have orient3d < 0; p is beyond the face
-                // opposite vertex i when replacing that vertex flips it.
-                if (predicates.orient3d(w[0], w[1], w[2], w[3]) > 0) {
-                    if (!b.isFinite(b.facets.items[g].verts)) {
-                        // Outside the xyz hull across a boundary triangle:
-                        // its infinite facet sees p.
-                        if (b.side(&b.facets.items[g], p) <= 0) return error.Tie;
-                        return g;
-                    }
-                    prev = t;
-                    t = g;
-                    continue :walk;
+                if (s[i] <= 0 or g == prev) continue;
+                if (!b.isFinite(b.facets.items[g].verts)) {
+                    // Outside the xyz hull across a boundary triangle:
+                    // its infinite facet sees p.
+                    if (b.side(&b.facets.items[g], p) <= 0) return error.Tie;
+                    return g;
                 }
+                prev = t;
+                t = g;
+                continue :walk;
             }
             // p is in the closed tetrahedron t.
-            const s = b.side(f, p);
-            if (s == 0) return error.Tie;
-            return if (s > 0) t else null;
+            const sp = b.side(f, p);
+            if (sp == 0) return error.Tie;
+            return if (sp > 0) t else null;
         }
     }
 

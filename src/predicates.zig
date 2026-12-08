@@ -260,6 +260,56 @@ pub fn orient3d(a: Vec3, b: Vec3, c: Vec3, d: Vec3) i8 {
     return orient3dExact(a, b, c, d);
 }
 
+/// Exact signs of orient3d(t with t[i] replaced by q) for i = 0..3: the
+/// four tests of a point against the faces of a tetrahedron, sharing their
+/// differences and cross products.
+pub fn orient3dSwap(t: [4]Vec3, q: Vec3) [4]i8 {
+    // With every point translated by -q, orient3d(w) for w[i] = q is
+    // (-1)^i det of the other three rows in order: the 4x4 determinant
+    // with rows (w_k, 1) equals -orient3d and has the unit row (0, 0, 0, 1)
+    // at i.
+    var r: [4]Vec3 = undefined;
+    for (0..4) |k| r[k] = .{ t[k][0] - q[0], t[k][1] - q[1], t[k][2] - q[2] };
+    const cd = cross(r[2], r[3]);
+    const bd = cross(r[1], r[3]);
+    const bc = cross(r[1], r[2]);
+    const dets = [4][2]f64{ dotPerm(r[1], cd), dotPerm(r[0], cd), dotPerm(r[0], bd), dotPerm(r[0], bc) };
+    var out: [4]i8 = undefined;
+    inline for (0..4) |i| {
+        // Each is the 3x3 determinant of rounded differences, as in
+        // `orient3d`, so the same bound holds.
+        const det = if (i % 2 == 0) dets[i][0] else -dets[i][0];
+        const bound = orient3d_bound * dets[i][1] + tiny;
+        out[i] = if (det > bound) 1 else if (det < -bound) -1 else exact: {
+            var w = t;
+            w[i] = q;
+            break :exact orient3dExact(w[0], w[1], w[2], w[3]);
+        };
+    }
+    return out;
+}
+
+/// Products of a cross product y x z, kept apart for the permanent.
+const Cross = struct { p: [3][2]f64 };
+
+inline fn cross(y: Vec3, z: Vec3) Cross {
+    return .{ .p = .{
+        .{ y[1] * z[2], y[2] * z[1] },
+        .{ y[0] * z[2], y[2] * z[0] },
+        .{ y[0] * z[1], y[1] * z[0] },
+    } };
+}
+
+/// det[x; y; z] given y x z, with its permanent.
+inline fn dotPerm(x: Vec3, c: Cross) [2]f64 {
+    const p = c.p;
+    const det = x[0] * (p[0][0] - p[0][1]) - x[1] * (p[1][0] - p[1][1]) + x[2] * (p[2][0] - p[2][1]);
+    const perm = @abs(x[0]) * (@abs(p[0][0]) + @abs(p[0][1])) +
+        @abs(x[1]) * (@abs(p[1][0]) + @abs(p[1][1])) +
+        @abs(x[2]) * (@abs(p[2][0]) + @abs(p[2][1]));
+    return .{ det, perm };
+}
+
 /// Sign of det[b - a; c - a; d - a; e - a] for 4D points, exact.
 pub fn orient4d(a: Vec4, b: Vec4, c: Vec4, d: Vec4, e: Vec4) i8 {
     return Plane4.init(a, b, c, d).side(a, b, c, d, e);
@@ -426,6 +476,33 @@ test "orient3d: exact and filtered agree on random points" {
         const want: i8 = if (approx > 0) 1 else -1;
         try testing.expectEqual(want, orient3dExact(p[0], p[1], p[2], p[3]));
         try testing.expectEqual(want, orient3d(p[0], p[1], p[2], p[3]));
+    }
+}
+
+test "orient3dSwap: matches orient3d, including exact zeros" {
+    var rng = Rng{ .state = 23 };
+    for (0..3000) |iter| {
+        var t: [4]Vec3 = undefined;
+        for (&t) |*v| v.* = .{ rng.next() * 10 - 5, rng.next() * 10 - 5, rng.next() * 10 - 5 };
+        var q: Vec3 = .{ rng.next() * 10 - 5, rng.next() * 10 - 5, rng.next() * 10 - 5 };
+        if (iter % 3 == 1) {
+            // On the plane of a face (an affine combination with exact
+            // binary weights) or on a vertex.
+            for (0..3) |a| q[a] = 0.25 * t[0][a] + 0.75 * t[1][a] + (t[2][a] - t[1][a]) * 0.5;
+            for (&t) |*v| {
+                for (v) |*x| x.* = @round(x.* * 8) / 8;
+            }
+            for (&q) |*x| x.* = @round(x.* * 8) / 8;
+            for (0..3) |a| q[a] = 0.5 * t[0][a] + 0.5 * t[1][a];
+        } else if (iter % 3 == 2) {
+            q = t[iter % 4];
+        }
+        const s = orient3dSwap(t, q);
+        for (0..4) |i| {
+            var w = t;
+            w[i] = q;
+            try testing.expectEqual(orient3d(w[0], w[1], w[2], w[3]), s[i]);
+        }
     }
 }
 
