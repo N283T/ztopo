@@ -54,6 +54,23 @@ carrying their own triangulation.
   scaling it does not change the lower hull, only the filter's success
   rate. All tests read this one array, so they cannot contradict each
   other.
+- **Magnitude range.** Exactness holds only while no step overflows and no
+  product underflows (an underflowed two-product is no longer error-free,
+  and its absolute error can be amplified by later large factors beyond any
+  fixed slack). A nonzero double of magnitude at least 2^-128 is a
+  multiple of 2^-180, and so are differences and rounded sums of such
+  values, so a product of up to four of them is a multiple of 2^-720 and
+  exact even in the subnormal range; degree four is the most any predicate
+  or filter forms. The normalized facet normal of Quickhull's filter
+  divides a cofactor of at least 2^-540 by a length of at most 2^391, so it
+  stays a normal number, and nothing exceeds the orient4d permanent, below
+  2^522 for magnitudes up to 2^128. `triangulate` therefore rejects, with
+  `InputOutOfRange`, any lifted coordinate (x, y, z or the height) that is
+  nonzero with a magnitude outside [2^-128, 2^128] (about 2.9e-39 to
+  3.4e38). The height is at most about 3 extent + |w| / extent, so only
+  absurd coordinates or weights, or a height that cancels to a tiny nonzero
+  value (unperturbed points spread over less than about 1e-19), hit it.
+  The check is one pass over the lifted points.
 - **Ties.** A point exactly on a facet's hyperplane is not above it. Such a
   point is never added while it lies on the current hull boundary, so a
   lifted point exactly on the lower hull without being a vertex of it is

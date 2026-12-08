@@ -42,6 +42,10 @@ _CODE_NAMES = {
 _REASONS = {
     "InsufficientPoints": "no points, or points and radii of different lengths",
     "NonFiniteInput": "a coordinate or radius is NaN or infinite",
+    "InputOutOfRange": (
+        "a coordinate or lifted weight is nonzero and outside the magnitude range "
+        "2^-128..2^128 where the triangulation is exact"
+    ),
     "InvalidInput": "a radius plus probe is negative or not finite",
     "DegenerateInput": "the points are degenerate (the triangulation could not be started)",
     "InvalidOptions": "invalid options (max_dim must be 1..3, max_edge_length >= 0)",

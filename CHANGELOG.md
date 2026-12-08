@@ -102,6 +102,12 @@
 
 ### Fixed
 
+- `regular.triangulate` and `regular.delaunay` return the new
+  `InputOutOfRange` error for a nonzero coordinate or lifted height outside
+  2^-128..2^128 in magnitude, where the exact predicates could overflow or
+  underflow: coordinates above about 1e80 gave wrong tetrahedra, about
+  1e103 crashed.
+
 - The dense Laplacian solver failed with `NoConvergence` on some graphs with
   many isolated vertices.
 

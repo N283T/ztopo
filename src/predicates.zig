@@ -13,19 +13,56 @@
 //!   orient3d(a, b, c, d) = sign det[b - a; c - a; d - a]
 //!   orient4d(a, b, c, d, e) = sign det[b - a; c - a; d - a; e - a]
 //!
-//! The error bounds ignore underflow: an absolute slack of 2^-1000 is added
-//! to every bound, which covers it for any input whose determinant terms are
-//! not themselves below that. Overflow (coordinates beyond about 1e75) is not
-//! handled.
+//! Range. The results are exact, and the filters' error bounds valid, when
+//! every coordinate passed in is 0 or has a magnitude in [2^-128, 2^128]
+//! (`inRange`); callers check this (`regular.triangulate` does). Outside it,
+//! overflow or underflow can give wrong signs (an underflowed product breaks
+//! the error-free two-product, and its absolute error can be amplified by
+//! later large factors, beyond any fixed slack). Why the range suffices:
+//!
+//!   - Grid. A nonzero double of magnitude >= 2^-128 is a multiple of
+//!     2^-180, and so is any difference or rounded sum of such values
+//!     (rounding goes to a coarser power-of-two grid). A product of k such
+//!     factors is a multiple of 2^(-180 k); for k <= 4 that is >= 2^-1074,
+//!     so a product that lands in the subnormal range is exact, and the
+//!     residual of every two-product is representable. With the degree-4
+//!     determinants here (degree 3 in orient3d), no operation of the exact
+//!     path or of the filters loses anything to underflow; each rounding has
+//!     relative error u.
+//!   - Normalization. `Plane4.init` scales its normal by 1/len with len <
+//!     2^500 (else not at all). A nonzero cofactor is >= 2^-540 (degree 3)
+//!     and len <= 2^391 (cofactors are at most 6 (2^129)^3), so scaled
+//!     components and error coefficients stay >= 2^-1022: normal numbers.
+//!   - Overflow. Every intermediate is bounded by the determinant's
+//!     permanent, at most 10 * 2 * 2^128 * 6 * 2^384 < 2^522 for orient4d.
+//!
+//! The margins are wide: values derived from in-range ones with a few more
+//! bits or a factor of a few in magnitude (as `regular` builds for its
+//! lower-dimensional cases) are covered as well.
+//!
+//! The absolute slack `tiny` = 2^-1000 added to each bound then only covers
+//! the final products of a filter sum underflowing, at most 2^-1075 each.
 
 const std = @import("std");
 
 pub const Vec3 = [3]f64;
 pub const Vec4 = [4]f64;
 
+/// Magnitude range of nonzero coordinates on which the predicates are exact
+/// (see the top of this file).
+pub const min_magnitude: f64 = 0x1p-128;
+pub const max_magnitude: f64 = 0x1p128;
+
+/// Whether `x` is 0 or has a magnitude in [min_magnitude, max_magnitude]
+/// (false for NaN and infinities).
+pub inline fn inRange(x: f64) bool {
+    const a = @abs(x);
+    return a == 0.0 or (a >= min_magnitude and a <= max_magnitude);
+}
+
 /// Unit roundoff of f64.
 const u: f64 = 0x1p-53;
-/// Absolute slack added to error bounds to cover underflow.
+/// Absolute slack added to error bounds (see the top of this file).
 const tiny: f64 = 0x1p-1000;
 /// Relative error of the filtered 3x3 determinant (8 roundings per term,
 /// rounded up generously).

@@ -76,6 +76,7 @@ fn fail(err: anyerror) c_int {
         error.OutOfMemory => ZTOPO_ERROR_OUT_OF_MEMORY,
         error.InsufficientPoints,
         error.NonFiniteInput,
+        error.InputOutOfRange,
         error.InvalidInput,
         error.InvalidOptions,
         error.InvalidPoint,

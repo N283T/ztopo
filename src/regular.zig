@@ -58,6 +58,10 @@ pub const Error = error{
     /// or the lifted points of a planar input are themselves coplanar.
     DegenerateInput,
     NonFiniteInput,
+    /// A coordinate or lifted height (see `triangulate`) is nonzero with a
+    /// magnitude outside `predicates.min_magnitude..predicates.max_magnitude`,
+    /// where the predicates are not guaranteed exact.
+    InputOutOfRange,
 } || Allocator.Error;
 
 fn sub(a: Vec3, b: Vec3) Vec3 {
@@ -182,6 +186,12 @@ fn jitter(i: usize) f64 {
 /// vertices is reported redundant; with the default perturbation this needs
 /// an exact coincidence of perturbed weights.
 ///
+/// Exactness needs every coordinate and every h_i to be 0 or of magnitude
+/// between 2^-128 and 2^128 (about 2.9e-39 to 3.4e38); otherwise the result
+/// is `error.InputOutOfRange`. As |h_i| <= 3 s + |w_i - perturbation *
+/// jitter(i)| / s, this only rules out absurdly large coordinates or
+/// weights, or a height that cancels to a tiny nonzero value.
+///
 /// Points that all lie in a plane or on a line, and inputs of fewer than 5
 /// points, are triangulated in their affine hull (see `Triangulation.dim`).
 pub fn triangulate(allocator: Allocator, points: []const Vec3, weights: []const f64, options: Options) Error!Triangulation {
@@ -225,9 +235,17 @@ fn triangulateLifted(allocator: Allocator, points: []const Vec3, weights: ?[]con
     // Scale the lifted coordinate to the range of the others (qhull's Qbb).
     // The predicates are exact either way; this keeps the floating-point
     // distances used to pick the next hull point well balanced.
-    if (extent > 1.0) {
-        for (lifted) |*l| l[3] /= extent;
+    // The predicates are exact on these values only within a magnitude
+    // range (see predicates.zig); this also rejects an infinite or NaN lift
+    // from finite but huge input. (Dividing by 1 changes nothing.)
+    const scale = if (extent > 1.0) extent else 1.0;
+    var in_range = true;
+    for (lifted) |*l| {
+        l[3] /= scale;
+        in_range = in_range and predicates.inRange(l[0]) and predicates.inRange(l[1]) and
+            predicates.inRange(l[2]) and predicates.inRange(l[3]);
     }
+    if (!in_range) return error.InputOutOfRange;
 
     if (n < 5) return lowerDimensional(allocator, points, lifted);
     // Quickhull's start decides whether the input counts as
@@ -1142,6 +1160,74 @@ test "triangulate: the incremental path gives Quickhull's triangulation" {
             try expectSameAsQuickhull(pts, ws, .{});
         }
     }
+}
+
+test "triangulate: exact at the ends of the magnitude range" {
+    // Scaling coordinates by 2^k and weights by 4^k scales the lift exactly
+    // (or keeps the triangulation combinatorially), so without perturbation
+    // the tetrahedra must not change.
+    const allocator = testing.allocator;
+    var rng = Rng{ .state = 99 };
+    var base: [300]Vec3 = undefined;
+    var base_w: [300]f64 = undefined;
+    for (&base, &base_w, 0..) |*p, *w, i| {
+        p.* = .{ rng.next() * 30.0, rng.next() * 30.0, rng.next() * 30.0 };
+        // A few exact zeros, which are always in range.
+        if (i % 50 == 0) p.*[i % 3] = 0.0;
+        w.* = 1.0 + rng.next();
+    }
+    var want = try triangulate(allocator, &base, &base_w, .{ .perturbation = 0 });
+    defer want.deinit(allocator);
+    for ([_]i32{ -60, 120 }) |k| {
+        var pts: [300]Vec3 = undefined;
+        var ws: [300]f64 = undefined;
+        // Multiplying by a power of two is exact (std.math.ldexp(0, k) is
+        // not 0 in this Zig version).
+        const f = std.math.ldexp(@as(f64, 1.0), k);
+        for (&pts, &ws, base, base_w) |*p, *w, bp, bw| {
+            for (p, bp) |*x, bx| x.* = bx * f;
+            w.* = bw * f * f;
+        }
+        var got = try triangulate(allocator, &pts, &ws, .{ .perturbation = 0 });
+        defer got.deinit(allocator);
+        try testing.expectEqualSlices([4]u32, want.tets, got.tets);
+        try expectSameAsQuickhull(&pts, &ws, .{ .perturbation = 0 });
+    }
+}
+
+test "triangulate: rejects magnitudes outside the exact range" {
+    const allocator = testing.allocator;
+    var pts = [_]Vec3{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ 1, 1, 1 }, .{ 0.3, 0.2, 0.4 } };
+    var ws: [6]f64 = @splat(0.0);
+    var ok = try triangulate(allocator, &pts, &ws, .{});
+    ok.deinit(allocator);
+    const cases = [_]struct { coord: f64, weight: f64 }{
+        // Beyond max_magnitude (1e103 used to panic, 1e80 gave wrong output).
+        .{ .coord = 0x1p129, .weight = 0 },
+        .{ .coord = 1e103, .weight = 0 },
+        .{ .coord = -1e80, .weight = 0 },
+        // A nonzero coordinate below min_magnitude.
+        .{ .coord = 0x1p-129, .weight = 0 },
+        .{ .coord = -1e-300, .weight = 0 },
+        // A weight so large that the lifted height leaves the range.
+        .{ .coord = 0.5, .weight = 1e300 },
+    };
+    for (cases) |c| {
+        pts[5][1] = c.coord;
+        ws[5] = c.weight;
+        try testing.expectError(error.InputOutOfRange, triangulate(allocator, &pts, &ws, .{}));
+        if (c.weight == 0) try testing.expectError(error.InputOutOfRange, delaunay(allocator, &pts, .{}));
+    }
+    // Non-finite input keeps its own error.
+    pts[5][1] = std.math.nan(f64);
+    ws[5] = 0;
+    try testing.expectError(error.NonFiniteInput, triangulate(allocator, &pts, &ws, .{}));
+    // The limits themselves are accepted.
+    try testing.expect(predicates.inRange(predicates.min_magnitude) and predicates.inRange(-predicates.max_magnitude));
+    try testing.expect(!predicates.inRange(std.math.inf(f64)) and !predicates.inRange(std.math.nan(f64)));
+    pts[5][1] = predicates.min_magnitude;
+    var small = try triangulate(allocator, &pts, &ws, .{});
+    small.deinit(allocator);
 }
 
 test "triangulate: a vertex in every tetrahedron sorts like any other" {
