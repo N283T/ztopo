@@ -13,18 +13,23 @@ pub fn build(b: *std.Build) void {
     const heavy_options = b.addOptions();
     heavy_options.addOption(bool, "heavy", true);
 
+    // Standalone BinaryCIF (`bcif`) and trajectory I/O (`traj`) modules from
+    // zbiokit-commons.
+    const commons = b.dependency("zbiokit_commons", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const bcif_mod = commons.module("bcif");
+    const traj_mod = commons.module("traj");
+
     const mod = b.addModule("ztopo", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
-        .imports = &.{.{ .name = "test_options", .module = test_options.createModule() }},
+        .imports = &.{
+            .{ .name = "test_options", .module = test_options.createModule() },
+            .{ .name = "zbiokit_bcif", .module = bcif_mod },
+        },
     });
-
-    // Only the CLI reads trajectories (standalone `traj` module from
-    // zbiokit-commons, avoiding any dependency on ztraj).
-    const traj_mod = b.dependency("zbiokit_commons", .{
-        .target = target,
-        .optimize = optimize,
-    }).module("traj");
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
@@ -98,7 +103,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "test_options", .module = heavy_options.createModule() }},
+            .imports = &.{
+                .{ .name = "test_options", .module = heavy_options.createModule() },
+                .{ .name = "zbiokit_bcif", .module = bcif_mod },
+            },
         }),
         .filters = &.{"against the reference"},
     });

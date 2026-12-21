@@ -6,8 +6,8 @@
     .dependencies = .{
         // Trajectory readers for the CLI. The library module does not use it.
         .zbiokit_commons = .{
-            .url = "git+https://github.com/N283T/zbiokit-commons.git?ref=v0.2.1#97beaae307af3d1dc1b18726b6126d8e0ab9b735",
-            .hash = "zbiokit_commons-0.2.1-lQwT3sfRBwCDIBSD7Iy15mL3ouvLNE1BlYNLImzQmo6j",
+            .url = "git+https://github.com/N283T/zbiokit-commons.git?ref=v0.3.0#518731673d8f33cc4da0f37cb9b78e77f3bc4580",
+            .hash = "zbiokit_commons-0.3.0-lQwT3pBwCQA9wJQ9NqPKIBnaenn1HB_fm7YwhyD5MhG9",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "CHANGELOG.md", "DESIGN.md", "LICENSE" },

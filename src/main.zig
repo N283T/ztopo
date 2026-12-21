@@ -8,7 +8,7 @@ const usage_text =
     \\ztopo {s} — weighted alpha complexes and persistent homology for structures
     \\
     \\USAGE:
-    \\  ztopo [OPTIONS] <structure.pdb|structure.cif[.gz]|balls.xyzr>...
+    \\  ztopo [OPTIONS] <structure.pdb|structure.cif|structure.bcif[.gz]|balls.xyzr>...
     \\
     \\Writes persistence pairs as TSV to stdout and a summary to stderr.
     \\With several inputs the files are processed in parallel, every row
