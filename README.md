@@ -150,7 +150,7 @@ Any number of atoms works. Atoms that all lie exactly in a plane or on a line
 are analysed as the alpha complex of that plane or line (no tetrahedra), which
 is what the 3D complex degenerates to.
 
-Input is PDB or mmCIF (optionally gzipped), or a `.xyzr` text file with
+Input is PDB, mmCIF, or BinaryCIF (optionally gzipped), or a `.xyzr` text file with
 `x y z radius` per line. Run `ztopo --help` for the other selection options
 (model, hydrogens, HETATM, water, altloc) and `--probe`.
 
@@ -203,8 +203,8 @@ uv run --with gudhi --with numpy scripts/compare_gudhi.py random:500:1 structure
 
 ## Build
 
-Requires Zig 0.17.1. The CLI fetches `ztraj` for its trajectory readers; the
-`ztopo` library module itself has no dependencies.
+Requires Zig 0.17.1. The CLI fetches `ztraj` for its trajectory readers and the
+`ztopo` library fetches `zbiokit-commons` (`bcif` module) for BinaryCIF input.
 
 ```bash
 zig build              # build zig-out/bin/ztopo

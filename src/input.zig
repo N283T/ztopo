@@ -1,5 +1,5 @@
-//! Structure input (pipeline step 1): PDB and mmCIF atoms with explicit
-//! model, altloc, hydrogen and selection policies.
+//! Structure input (pipeline step 1): PDB, mmCIF, and BinaryCIF atoms with
+//! explicit model, altloc, hydrogen and selection policies.
 //!
 //! Conventions follow the sibling tools (`zsasa`, `zpocket`):
 //!
@@ -16,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const radii = @import("radii.zig");
 const pdb = @import("input_pdb.zig");
 const cif = @import("input_cif.zig");
+const bcif = @import("input_bcif.zig");
 
 pub const Atom = struct {
     pos: [3]f64,
@@ -79,7 +80,7 @@ pub const Structure = struct {
     }
 };
 
-pub const Format = enum { pdb, mmcif };
+pub const Format = enum { pdb, mmcif, bcif };
 
 pub const ParseError = error{
     /// The requested model does not exist in the file.
@@ -98,16 +99,23 @@ pub const ParseError = error{
 } || Allocator.Error;
 
 /// Guess the format from the file name (a trailing `.gz` is ignored), falling
-/// back to the content: a file whose first data line starts with `data_` is
-/// mmCIF, anything else is PDB.
+/// back to the content: a file starting with a MessagePack map header is
+/// BinaryCIF, a file whose first data line starts with `data_` is mmCIF,
+/// anything else is PDB.
 pub fn detectFormat(path: []const u8, bytes: []const u8) Format {
     var name = path;
     if (std.ascii.endsWithIgnoreCase(name, ".gz")) name = name[0 .. name.len - 3];
+    if (std.ascii.endsWithIgnoreCase(name, ".bcif")) return .bcif;
     for ([_][]const u8{ ".cif", ".mmcif" }) |ext| {
         if (std.ascii.endsWithIgnoreCase(name, ext)) return .mmcif;
     }
     for ([_][]const u8{ ".pdb", ".ent", ".pdb1" }) |ext| {
         if (std.ascii.endsWithIgnoreCase(name, ext)) return .pdb;
+    }
+
+    if (bytes.len > 0) {
+        const b = bytes[0];
+        if ((b >= 0x80 and b <= 0x8f) or b == 0xde or b == 0xdf) return .bcif;
     }
 
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -126,6 +134,7 @@ pub fn parse(allocator: Allocator, bytes: []const u8, format: Format, options: O
     switch (format) {
         .pdb => try pdb.parse(&collector, bytes),
         .mmcif => try cif.parse(&collector, bytes),
+        .bcif => try bcif.parse(&collector, bytes),
     }
     return collector.finish();
 }
@@ -409,6 +418,7 @@ const testing = std.testing;
 test {
     _ = pdb;
     _ = cif;
+    _ = bcif;
     _ = radii;
 }
 
@@ -434,9 +444,12 @@ test "detectFormat: by extension" {
     try testing.expectEqual(Format.mmcif, detectFormat("1abc.cif", ""));
     try testing.expectEqual(Format.mmcif, detectFormat("AF-P12345-F1-model_v6.CIF.GZ", ""));
     try testing.expectEqual(Format.mmcif, detectFormat("x.mmcif", "ATOM  "));
+    try testing.expectEqual(Format.bcif, detectFormat("1abc.bcif", ""));
+    try testing.expectEqual(Format.bcif, detectFormat("1abc.BCIF.GZ", ""));
 }
 
 test "detectFormat: by content" {
+    try testing.expectEqual(Format.bcif, detectFormat("model", &.{ 0x83, 0xa7 }));
     try testing.expectEqual(Format.mmcif, detectFormat("model", "# comment\n\ndata_1ABC\n#\n"));
     try testing.expectEqual(Format.pdb, detectFormat("model", "HEADER    HYDROLASE\nATOM      1\n"));
     try testing.expectEqual(Format.pdb, detectFormat("", ""));

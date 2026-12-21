@@ -10,7 +10,7 @@ carrying their own triangulation.
 
 ## Pipeline
 
-1. **Input.** PDB/mmCIF atoms with explicit model, altloc, hydrogen and
+1. **Input.** PDB/mmCIF/BinaryCIF (`.bcif[.gz]`) atoms with explicit model, altloc, hydrogen and
    selection policies (same conventions as sibling tools).
 2. **Radii.** Per-element van der Waals radii, optionally inflated by a probe
    radius. Weights are `w = r^2`.
@@ -170,8 +170,9 @@ carrying their own triangulation.
   zero counts match `persistence.betti` and persistent Betti numbers in the
   tests and on random complexes up to 600 balls.
 - **Trajectories and JSON are CLI concerns.** The library takes points and
-  radii. The CLI reads trajectories with `zbiokit-commons`'s `traj` module (its only
-  dependency; the `ztopo` module has none) and uses the input structure as
+  radii (plus PDB/mmCIF/BinaryCIF parsing in `input`, using `zbiokit-commons`'s
+  `bcif` module). The CLI reads trajectories with `zbiokit-commons`'s `traj` module
+  and uses the input structure as
   topology: `input.Atom.index` is the atom's record number before filtering,
   which is its index in a frame. Every report is written as a TSV table and
   `--format json` converts that table (`table_json.zig`), so both formats
@@ -239,7 +240,7 @@ carrying their own triangulation.
   and each maps to its H2 pair through its last tetrahedron. Reported volume
   is that of the tetrahedra, not the empty space. H1 classes (tunnels,
   loops) and H2 classes have representative cycles in the library
-  (`cycles.zig`), not yet in the CLI.
+  (`cycles.zig`) and CLI (`--cycles`, `--raw-cycles`).
 
 ## Validation
 
