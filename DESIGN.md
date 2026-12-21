@@ -170,7 +170,7 @@ carrying their own triangulation.
   zero counts match `persistence.betti` and persistent Betti numbers in the
   tests and on random complexes up to 600 balls.
 - **Trajectories and JSON are CLI concerns.** The library takes points and
-  radii. The CLI reads trajectories with `ztraj`'s `ztraj-io` module (its only
+  radii. The CLI reads trajectories with `zbiokit-commons`'s `traj` module (its only
   dependency; the `ztopo` module has none) and uses the input structure as
   topology: `input.Atom.index` is the atom's record number before filtering,
   which is its index in a frame. Every report is written as a TSV table and
