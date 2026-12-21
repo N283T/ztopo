@@ -1,7 +1,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const ztopo = @import("ztopo");
-const traj_io = @import("ztraj-io");
+const traj_io = @import("zbiokit_traj");
 const table_json = @import("table_json.zig");
 
 const usage_text =
