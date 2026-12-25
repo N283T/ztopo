@@ -89,19 +89,19 @@ fn cross(a: Vec3, b: Vec3) Vec3 {
 
 /// Area of the part of a sphere of radius `r` beyond a plane at signed
 /// distance `h` from the center.
-fn capArea(r: f64, h: f64) f64 {
+pub fn capArea(r: f64, h: f64) f64 {
     const hc = std.math.clamp(h, -r, r);
     return 2.0 * pi * r * (r - hc);
 }
 
 /// Volume of the part of a ball of radius `r` beyond a plane at signed
 /// distance `h` from the center.
-fn capVolume(r: f64, h: f64) f64 {
+pub fn capVolume(r: f64, h: f64) f64 {
     const hc = std.math.clamp(h, -r, r);
     return pi * (r - hc) * (r - hc) * (2.0 * r + hc) / 3.0;
 }
 
-const AreaVolume = struct { area: f64, volume: f64 };
+pub const AreaVolume = struct { area: f64, volume: f64 };
 
 /// Area and volume of the intersection of two caps of a ball of radius `r`
 /// centered at the origin: `{x : x.u1 >= h1, x.u2 >= h2}` for unit vectors
@@ -131,7 +131,7 @@ fn doubleCap(r: f64, h1: f64, h2: f64, theta_in: f64) AreaVolume {
 
 /// `doubleCap` from the sine, cosine and `1 - cos` of the angle, so that
 /// the caller can form them from vectors without trigonometry.
-fn doubleCapSc(r: f64, h1_in: f64, h2_in: f64, s: f64, c: f64, one_minus_c: f64) AreaVolume {
+pub fn doubleCapSc(r: f64, h1_in: f64, h2_in: f64, s: f64, c: f64, one_minus_c: f64) AreaVolume {
     const h1 = std.math.clamp(h1_in, -r, r);
     const h2 = std.math.clamp(h2_in, -r, r);
     const rho1 = r * r - h1 * h1;
@@ -165,7 +165,7 @@ fn sinDouble(y: f64, x: f64) f64 {
 
 /// Signed distance from `p_i` to the radical plane of balls `i` and `j`,
 /// along `p_j - p_i`. Null for coincident centers.
-fn planeDistance(pi_: Vec3, wi: f64, pj: Vec3, wj: f64) ?f64 {
+pub fn planeDistance(pi_: Vec3, wi: f64, pj: Vec3, wj: f64) ?f64 {
     const e = sub(pj, pi_);
     const d2 = dot(e, e);
     if (!(d2 > 0.0)) return null;
@@ -181,7 +181,7 @@ fn planeDistance(pi_: Vec3, wi: f64, pj: Vec3, wj: f64) ?f64 {
 /// with each other (balls almost at the same place); projecting `c - a`
 /// and `d - a` off the edge, as before, cancelled to a relative error of
 /// 1e-3 for points 1e-6 apart.
-fn dihedral(a: Vec3, b: Vec3, c: Vec3, d: Vec3) f64 {
+pub fn dihedral(a: Vec3, b: Vec3, c: Vec3, d: Vec3) f64 {
     const e = sub(b, a);
     if (!(dot(e, e) > 0.0)) return 0.0;
     const nc = cross(e, nearer(a, b, c));
